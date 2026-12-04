@@ -48,12 +48,16 @@ from spd_model_injector import __version__
 from spd_model_injector.core.refdes_export import export_refdes_xlsx
 from spd_model_injector.core.spd import (
     DcSetting,
+    DiffChannelRecord,
+    NetRecord,
     PartialCktBlock,
     PortRequest,
+    PowerNetRecord,
     RefDesRecord,
     SpdInventory,
     VrmSinkSetting,
     export_spice_model,
+    format_diff_channel_name,
     format_voltage,
     infer_voltage,
     is_number,
@@ -226,6 +230,15 @@ class MainWindow(QMainWindow):
         self.port_enabled_changes: dict[str, bool] = {}
         self.dc_settings: dict[str, DcSetting] = {}
         self.vrm_sink_settings: dict[tuple[str, str], dict[str, str]] = {}
+        self.channel_activation_changes: dict[str, bool] = {}
+        self.channel_group_changes: dict[str, str] = {}
+        self.diff_channels: list[DiffChannelRecord] = []
+        self._updating_channel_tree = False
+        self._channel_net_items: dict[str, QTreeWidgetItem] = {}
+        self._channel_diff_items: dict[str, QTreeWidgetItem] = {}
+        self._channel_group_items: dict[str, QTreeWidgetItem] = {}
+        self._net_record_map_source: tuple[NetRecord, ...] | None = None
+        self._net_record_map_cache: dict[str, NetRecord] = {}
         self._updating_port_management_table = False
         self._loading_editor = False
         self._batch_edit_pending = False
@@ -402,8 +415,29 @@ class MainWindow(QMainWindow):
         refdes_header.resizeSection(1, 130)
         refdes_header.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
 
+        self.channel_filter = QLineEdit()
+        self.channel_filter.setPlaceholderText("Filter channels...")
+        self.channel_filter.setClearButtonEnabled(True)
+        self.channel_filter.setToolTip("Filter channels by name across PWR, GND, Signal, and Differential pairs.")
+        self.channel_filter.textChanged.connect(self._apply_channel_filter)
+        self.channel_summary = QLabel("Load an SPD file to inspect channels.")
+        self.channel_summary.setProperty("muted", True)
+        self.channel_summary.setWordWrap(True)
+        self.channel_tree = QTreeWidget()
+        self.channel_tree.setObjectName("channel_tree")
+        self.channel_tree.setColumnCount(1)
+        self.channel_tree.setHeaderHidden(True)
+        self.channel_tree.setUniformRowHeights(True)
+        self.channel_tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.channel_tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.channel_tree.setAlternatingRowColors(True)
+        self.channel_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.channel_tree.customContextMenuRequested.connect(self._show_channel_context_menu)
+        self.channel_tree.itemChanged.connect(self._on_channel_item_changed)
+
         self.editor = DropModelEditor()
         self.editor.setObjectName("model_editor")
+        self.editor.setMinimumHeight(80)
         self.editor.fileDropped.connect(self.import_model_text)
         self.editor.fileDropError.connect(lambda message: self._show_validation(message, error=True))
         self.editor.textChanged.connect(self._on_editor_changed)
@@ -639,11 +673,30 @@ class MainWindow(QMainWindow):
         refdes_layout.addWidget(self.refdes_label)
         refdes_layout.addWidget(self.refdes_table, 1)
         work_splitter.addWidget(self.refdes_panel)
-        work_splitter.setSizes([770, 360])
+        self.channel_panel = QFrame()
+        self.channel_panel.setObjectName("channel_panel")
+        self.channel_panel.setProperty("panel", True)
+        self.channel_panel.setFrameShape(QFrame.Shape.StyledPanel)
+        self.channel_panel.setFrameShadow(QFrame.Shadow.Sunken)
+        self.channel_panel.setLineWidth(1)
+        channel_layout = QVBoxLayout(self.channel_panel)
+        channel_layout.setContentsMargins(8, 8, 8, 8)
+        channel_layout.setSpacing(6)
+        channel_layout.addWidget(section_title("CHANNEL LIST"))
+        channel_layout.addWidget(self.channel_filter)
+        channel_layout.addWidget(self.channel_summary)
+        channel_layout.addWidget(self.channel_tree, 1)
+        work_splitter.addWidget(self.channel_panel)
+        work_splitter.setSizes([640, 240, 280])
+        work_splitter.setStretchFactor(0, 2)
+        work_splitter.setStretchFactor(1, 1)
+        work_splitter.setStretchFactor(2, 1)
         work_splitter.setHandleWidth(8)
         right_layout.addWidget(work_splitter, 1)
         model_root.addWidget(right)
-        model_root.setSizes([270, 1130])
+        model_root.setSizes([240, 1160])
+        model_root.setStretchFactor(0, 0)
+        model_root.setStretchFactor(1, 1)
         model_root.setHandleWidth(8)
 
         port_root = QWidget()
@@ -816,8 +869,16 @@ class MainWindow(QMainWindow):
         self._filter_shortcut.activated.connect(self._focus_workspace_filter)
 
     def _focus_workspace_filter(self) -> None:
-        searches = {1: self.power_net_filter, 2: self.dc_net_filter, 3: self.vrm_sink_filter}
-        search = searches.get(self.workspace_tabs.currentIndex(), self.component_filter)
+        if self.workspace_tabs.currentIndex() == 0:
+            focused = self.focusWidget()
+            search = (
+                self.channel_filter
+                if focused is not None and (focused is self.channel_panel or self.channel_panel.isAncestorOf(focused))
+                else self.component_filter
+            )
+        else:
+            searches = {1: self.power_net_filter, 2: self.dc_net_filter, 3: self.vrm_sink_filter}
+            search = searches.get(self.workspace_tabs.currentIndex(), self.component_filter)
         search.setFocus()
         search.selectAll()
 
@@ -839,6 +900,8 @@ class MainWindow(QMainWindow):
             self.component_list,
             self.editor,
             self.refdes_table,
+            self.channel_filter,
+            self.channel_tree,
             self.power_net_list,
             self.port_refdes_table,
             self.port_management_table,
@@ -905,7 +968,7 @@ class MainWindow(QMainWindow):
         ]
 
     def _auto_reference_net(self) -> str | None:
-        return "DGND" if "DGND" in self.inventory.net_names else None
+        return "DGND" if "DGND" in self._effective_active_net_names() else None
 
     def _populate_port_refdes_table(self) -> None:
         self.port_refdes_table.clear()
@@ -1089,6 +1152,655 @@ class MainWindow(QMainWindow):
         self._update_port_readiness()
         self._update_generate_port_state()
 
+    # ---- Channel List (Activation / Group / Differential) ---------------------
+
+    def _net_record_map(self) -> dict[str, NetRecord]:
+        if self._net_record_map_source is not self.inventory.net_records:
+            self._net_record_map_cache = {record.net_name: record for record in self.inventory.net_records}
+            self._net_record_map_source = self.inventory.net_records
+        return self._net_record_map_cache
+
+    def _effective_channel_group(self, net_name: str) -> str:
+        record = self._net_record_map().get(net_name)
+        if record is None:
+            return ""
+        return self.channel_group_changes.get(net_name, record.group)
+
+    def _effective_channel_active(self, net_name: str) -> bool:
+        record = self._net_record_map().get(net_name)
+        if record is None:
+            return False
+        return self.channel_activation_changes.get(net_name, record.selected)
+
+    def _has_diff_channel_changes(self) -> bool:
+        return tuple(self.diff_channels) != self.inventory.diff_channels
+
+    def _has_channel_changes(self) -> bool:
+        return bool(self.channel_activation_changes or self.channel_group_changes or self._has_diff_channel_changes())
+
+    def _effective_power_nets(self) -> tuple[str, ...]:
+        if not self.inventory.net_records:
+            return self._inventory_power_nets(self.inventory)
+        return tuple(sorted({
+            record.net_name
+            for record in self.inventory.net_records
+            if self._effective_channel_group(record.net_name).lower() == "powernets"
+            and self._effective_channel_active(record.net_name)
+        }))
+
+    def _effective_ground_nets(self) -> tuple[str, ...]:
+        if not self.inventory.net_records:
+            return self._inventory_ground_nets(self.inventory)
+        return tuple(sorted({
+            record.net_name
+            for record in self.inventory.net_records
+            if self._effective_channel_group(record.net_name).lower() == "groundnets"
+            and self._effective_channel_active(record.net_name)
+        }))
+
+    def _effective_active_net_names(self) -> tuple[str, ...]:
+        if not self.inventory.net_records:
+            return self._inventory_net_names(self.inventory)
+        return tuple(sorted({
+            record.net_name
+            for record in self.inventory.net_records
+            if self._effective_channel_group(record.net_name)
+            and self._effective_channel_active(record.net_name)
+        }))
+
+    def _effective_power_net_records(self) -> tuple[PowerNetRecord, ...]:
+        if not self.inventory.net_records:
+            return self.inventory.power_net_records
+        return tuple(
+            PowerNetRecord(
+                net_name=record.net_name,
+                selected=self._effective_channel_active(record.net_name),
+                voltage=record.voltage,
+                ground_net=record.ground_net,
+                line_start_offset=record.line_start_offset,
+                line_end_offset=record.line_end_offset,
+                line=record.line,
+            )
+            for record in self.inventory.net_records
+            if self._effective_channel_group(record.net_name).lower() == "powernets"
+        )
+
+    def _sync_net_dependent_views(self) -> None:
+        if not self.inventory.net_records:
+            return
+        effective_power_all = {record.net_name for record in self._effective_power_net_records()}
+        for name in [net for net in self.dc_settings if net not in effective_power_all]:
+            del self.dc_settings[name]
+        checked = set(self._selected_power_nets())
+        power_nets = self._effective_power_nets()
+        active_nets = self._effective_active_net_names()
+        ground_nets = self._effective_ground_nets()
+        self.power_net_list.blockSignals(True)
+        self.power_net_list.clear()
+        for value in power_nets:
+            item = QListWidgetItem(str(value), self.power_net_list)
+            item.setData(Qt.ItemDataRole.UserRole, str(value))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if value in checked else Qt.CheckState.Unchecked)
+        self.power_net_list.blockSignals(False)
+        self._apply_power_net_filter(self.power_net_filter.text())
+        if "DGND" in active_nets:
+            self.reference_net_display.setText("Reference: Auto: DGND")
+        else:
+            self.reference_net_display.setText("Reference: no DGND found; Generate will ask for an exact reference NET")
+        current_ground = self.dc_ground_combo.currentText().strip()
+        self.dc_ground_combo.blockSignals(True)
+        self.dc_ground_combo.clear()
+        self.dc_ground_combo.addItems([str(name) for name in ground_nets])
+        if current_ground and current_ground in active_nets:
+            self.dc_ground_combo.setCurrentText(current_ground)
+        else:
+            default = "DGND" if "DGND" in active_nets else (str(ground_nets[0]) if ground_nets else "")
+            self.dc_ground_combo.setCurrentText(default)
+        self.dc_ground_combo.blockSignals(False)
+        self._populate_dc_table()
+        self._populate_port_refdes_table()
+        self._update_port_readiness()
+        self._update_generate_port_state()
+
+    def _style_channel_item(self, item: QTreeWidgetItem, modified: bool) -> None:
+        font = item.font(0)
+        font.setBold(modified)
+        item.setFont(0, font)
+        if modified:
+            item.setForeground(0, self._modified_color())
+        else:
+            item.setData(0, Qt.ItemDataRole.ForegroundRole, None)
+
+    def _populate_channel_tree(
+        self,
+        *,
+        preserve_expansion: bool = False,
+        expand_groups: set[str] | None = None,
+        expand_pairs: set[str] | None = None,
+    ) -> None:
+        expanded_groups: set[str] = set()
+        expanded_pairs: set[str] = set()
+        if preserve_expansion:
+            for key, item in self._channel_group_items.items():
+                if item.isExpanded():
+                    expanded_groups.add(key)
+            for name, item in self._channel_diff_items.items():
+                if item.isExpanded():
+                    expanded_pairs.add(name)
+        if expand_groups:
+            expanded_groups.update(expand_groups)
+        if expand_pairs:
+            expanded_pairs.update(expand_pairs)
+
+        self._updating_channel_tree = True
+        self.channel_tree.setUpdatesEnabled(False)
+        try:
+            self.channel_tree.clear()
+            self._channel_net_items.clear()
+            self._channel_diff_items.clear()
+            self._channel_group_items.clear()
+            if not self.inventory.net_records:
+                self.channel_summary.setText(
+                    "No .NetList channels found." if self.spd_path is not None else "Load an SPD file to inspect channels."
+                )
+                return
+
+            records = self.inventory.net_records
+            grouped: dict[str, list[NetRecord]] = {"PowerNets": [], "GroundNets": [], "": []}
+            extra_groups: list[str] = []
+            for record in records:
+                eff_group = self._effective_channel_group(record.net_name)
+                if eff_group.lower() == "powernets":
+                    key = "PowerNets"
+                elif eff_group.lower() == "groundnets":
+                    key = "GroundNets"
+                else:
+                    key = eff_group
+                if key not in grouped:
+                    grouped[key] = []
+                    extra_groups.append(key)
+                grouped[key].append(record)
+
+            group_keys = ["PowerNets", "GroundNets", "", *sorted(extra_groups, key=str.casefold)]
+            original_pairs = set(self.inventory.diff_channels)
+            signal_names = {record.net_name for record in grouped[""]}
+            active_pairs = [
+                pair for pair in self.diff_channels
+                if pair.net_a in signal_names and pair.net_b in signal_names
+            ]
+            paired_nets = {net for pair in active_pairs for net in (pair.net_a, pair.net_b)}
+            expand_signal_default = len(records) <= 200
+
+            for key in group_keys:
+                group_item = QTreeWidgetItem(self.channel_tree)
+                group_item.setData(0, Qt.ItemDataRole.UserRole, ("group", key))
+                group_item.setFlags(group_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                self._channel_group_items[key] = group_item
+
+                if key == "":
+                    for pair in sorted(active_pairs, key=lambda p: (p.net_a.casefold(), p.net_b.casefold())):
+                        pair_item = QTreeWidgetItem(group_item)
+                        pair_item.setText(0, f"[Diff] {pair.net_a} / {pair.net_b}")
+                        pair_item.setToolTip(0, pair.name)
+                        pair_item.setData(0, Qt.ItemDataRole.UserRole, ("diff", pair.name))
+                        pair_item.setFlags(pair_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                        self._channel_diff_items[pair.name] = pair_item
+                        pair_modified = pair not in original_pairs
+                        for net_name in (pair.net_a, pair.net_b):
+                            leg = QTreeWidgetItem(pair_item)
+                            leg.setText(0, net_name)
+                            leg.setData(0, Qt.ItemDataRole.UserRole, ("net", net_name))
+                            leg.setFlags(leg.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                            leg.setCheckState(
+                                0, Qt.CheckState.Checked if self._effective_channel_active(net_name) else Qt.CheckState.Unchecked
+                            )
+                            leg_mod = net_name in self.channel_activation_changes or net_name in self.channel_group_changes
+                            self._style_channel_item(leg, leg_mod)
+                            self._channel_net_items[net_name] = leg
+                            pair_modified = pair_modified or leg_mod
+                        self._style_channel_item(pair_item, pair_modified)
+                        pair_item.setExpanded(pair.name in expanded_pairs)
+
+                    single_records = [record for record in grouped[""] if record.net_name not in paired_nets]
+                    for record in sorted(single_records, key=lambda r: r.net_name.casefold()):
+                        net_item = QTreeWidgetItem(group_item)
+                        net_item.setText(0, record.net_name)
+                        net_item.setData(0, Qt.ItemDataRole.UserRole, ("net", record.net_name))
+                        net_item.setFlags(net_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                        net_item.setCheckState(
+                            0, Qt.CheckState.Checked if self._effective_channel_active(record.net_name) else Qt.CheckState.Unchecked
+                        )
+                        net_mod = record.net_name in self.channel_activation_changes or record.net_name in self.channel_group_changes
+                        self._style_channel_item(net_item, net_mod)
+                        self._channel_net_items[record.net_name] = net_item
+                else:
+                    for record in sorted(grouped[key], key=lambda r: r.net_name.casefold()):
+                        net_item = QTreeWidgetItem(group_item)
+                        net_item.setText(0, record.net_name)
+                        net_item.setData(0, Qt.ItemDataRole.UserRole, ("net", record.net_name))
+                        net_item.setFlags(net_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                        net_item.setCheckState(
+                            0, Qt.CheckState.Checked if self._effective_channel_active(record.net_name) else Qt.CheckState.Unchecked
+                        )
+                        net_mod = record.net_name in self.channel_activation_changes or record.net_name in self.channel_group_changes
+                        self._style_channel_item(net_item, net_mod)
+                        self._channel_net_items[record.net_name] = net_item
+
+                if preserve_expansion:
+                    group_item.setExpanded(key in expanded_groups)
+                else:
+                    group_item.setExpanded(key != "" or expand_signal_default)
+        finally:
+            self.channel_tree.setUpdatesEnabled(True)
+            self._updating_channel_tree = False
+        self._apply_channel_filter(self.channel_filter.text())
+
+    def _apply_channel_filter(self, text: str) -> None:
+        if not self.inventory.net_records:
+            return
+        needle = text.strip().casefold()
+        pair_map = {pair.name: pair for pair in self.diff_channels}
+        self._updating_channel_tree = True
+        self.channel_tree.setUpdatesEnabled(False)
+        try:
+            for idx in range(self.channel_tree.topLevelItemCount()):
+                group_item = self.channel_tree.topLevelItem(idx)
+                visible_in_group = 0
+                for child_idx in range(group_item.childCount()):
+                    child = group_item.child(child_idx)
+                    kind, key = child.data(0, Qt.ItemDataRole.UserRole)
+                    if kind == "diff":
+                        pair = pair_map.get(key)
+                        match = (
+                            not needle
+                            or (pair is not None and (
+                                needle in pair.name.casefold()
+                                or needle in pair.net_a.casefold()
+                                or needle in pair.net_b.casefold()
+                            ))
+                        )
+                        child.setHidden(not match)
+                        for leg_idx in range(child.childCount()):
+                            child.child(leg_idx).setHidden(not match)
+                        if match:
+                            visible_in_group += child.childCount()
+                            if needle:
+                                child.setExpanded(True)
+                    else:
+                        match = not needle or needle in str(key).casefold()
+                        child.setHidden(not match)
+                        if match:
+                            visible_in_group += 1
+                group_item.setHidden(bool(needle) and visible_in_group == 0)
+                if needle and visible_in_group > 0:
+                    group_item.setExpanded(True)
+        finally:
+            self.channel_tree.setUpdatesEnabled(True)
+            self._updating_channel_tree = False
+        self._refresh_channel_tree_states()
+
+    def _refresh_channel_tree_states(self) -> None:
+        if not self.inventory.net_records:
+            return
+        needle = self.channel_filter.text().strip()
+        original_pairs = set(self.inventory.diff_channels)
+        pair_map = {pair.name: pair for pair in self.diff_channels}
+        total_nets = visible_nets = active_total = 0
+        self._updating_channel_tree = True
+        try:
+            for idx in range(self.channel_tree.topLevelItemCount()):
+                group_item = self.channel_tree.topLevelItem(idx)
+                _, group_key = group_item.data(0, Qt.ItemDataRole.UserRole)
+                grp_total = grp_visible = grp_vis_active = 0
+                for child_idx in range(group_item.childCount()):
+                    child = group_item.child(child_idx)
+                    kind, key = child.data(0, Qt.ItemDataRole.UserRole)
+                    if kind == "diff":
+                        pair = pair_map.get(key)
+                        leg_active = 0
+                        leg_mod = pair is not None and pair not in original_pairs
+                        for leg_idx in range(child.childCount()):
+                            leg = child.child(leg_idx)
+                            _, net_name = leg.data(0, Qt.ItemDataRole.UserRole)
+                            is_act = self._effective_channel_active(net_name)
+                            grp_total += 1
+                            active_total += int(is_act)
+                            leg_active += int(is_act)
+                            leg_mod = leg_mod or (net_name in self.channel_activation_changes or net_name in self.channel_group_changes)
+                            if not child.isHidden():
+                                grp_visible += 1
+                                grp_vis_active += int(is_act)
+                        if leg_active == 0:
+                            child.setCheckState(0, Qt.CheckState.Unchecked)
+                        elif leg_active == child.childCount():
+                            child.setCheckState(0, Qt.CheckState.Checked)
+                        else:
+                            child.setCheckState(0, Qt.CheckState.PartiallyChecked)
+                        self._style_channel_item(child, leg_mod)
+                    else:
+                        is_act = self._effective_channel_active(key)
+                        grp_total += 1
+                        active_total += int(is_act)
+                        if not child.isHidden():
+                            grp_visible += 1
+                            grp_vis_active += int(is_act)
+                total_nets += grp_total
+                visible_nets += grp_visible
+                label = _channel_group_label(group_key)
+                if needle:
+                    group_item.setText(0, f"{label} ({grp_visible}/{grp_total} shown, {grp_vis_active} active)")
+                else:
+                    group_item.setText(0, f"{label} ({grp_vis_active}/{grp_total})")
+                if grp_visible == 0 or grp_vis_active == 0:
+                    group_item.setCheckState(0, Qt.CheckState.Unchecked)
+                elif grp_vis_active == grp_visible:
+                    group_item.setCheckState(0, Qt.CheckState.Checked)
+                else:
+                    group_item.setCheckState(0, Qt.CheckState.PartiallyChecked)
+        finally:
+            self._updating_channel_tree = False
+        pending = len(self.channel_activation_changes) + len(self.channel_group_changes) + int(self._has_diff_channel_changes())
+        shown = f"{visible_nets}/{total_nets} shown" if needle else f"{total_nets} channels"
+        diff_note = f", {len(self.diff_channels)} diff" if self.diff_channels else ""
+        pending_note = f" · {pending} pending" if pending else ""
+        self.channel_summary.setText(f"{shown} ({active_total} active{diff_note}){pending_note}")
+
+    def _on_channel_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
+        if self._updating_channel_tree or column != 0 or self._busy:
+            return
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        kind, key = data
+        active = item.checkState(0) == Qt.CheckState.Checked
+        if kind == "net":
+            self.set_channels_active([str(key)], active)
+        elif kind == "diff":
+            pair = next((p for p in self.diff_channels if p.name == key), None)
+            if pair is not None:
+                self.set_channels_active([pair.net_a, pair.net_b], active)
+        elif kind == "group":
+            self.set_channels_active(self._visible_channel_names(str(key)), active)
+
+    def _visible_channel_names(self, group_key: str | None = None) -> list[str]:
+        names: list[str] = []
+        for idx in range(self.channel_tree.topLevelItemCount()):
+            group_item = self.channel_tree.topLevelItem(idx)
+            _, key = group_item.data(0, Qt.ItemDataRole.UserRole)
+            if group_key is not None and key != group_key:
+                continue
+            if group_item.isHidden():
+                continue
+            for child_idx in range(group_item.childCount()):
+                child = group_item.child(child_idx)
+                if child.isHidden():
+                    continue
+                child_kind, child_key = child.data(0, Qt.ItemDataRole.UserRole)
+                if child_kind == "diff":
+                    for leg_idx in range(child.childCount()):
+                        leg = child.child(leg_idx)
+                        if not leg.isHidden():
+                            names.append(str(leg.data(0, Qt.ItemDataRole.UserRole)[1]))
+                elif child_kind == "net":
+                    names.append(str(child_key))
+        return list(dict.fromkeys(names))
+
+    def _selected_channel_names(self) -> list[str]:
+        names: list[str] = []
+        pair_map = {pair.name: pair for pair in self.diff_channels}
+        for item in self.channel_tree.selectedItems():
+            if item.isHidden():
+                continue
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(data, tuple) or len(data) != 2:
+                continue
+            kind, key = data
+            if kind == "net":
+                names.append(str(key))
+            elif kind == "diff" and key in pair_map:
+                pair = pair_map[key]
+                names.extend((pair.net_a, pair.net_b))
+            elif kind == "group":
+                names.extend(self._visible_channel_names(str(key)))
+        return list(dict.fromkeys(names))
+
+    def _diff_pair_candidates(self) -> tuple[str, str] | None:
+        selected = [item for item in self.channel_tree.selectedItems() if not item.isHidden()]
+        if len(selected) != 2:
+            return None
+        nets: list[str] = []
+        paired = {net for pair in self.diff_channels for net in (pair.net_a, pair.net_b)}
+        for item in selected:
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(data, tuple) or data[0] != "net":
+                return None
+            net_name = str(data[1])
+            if self._effective_channel_group(net_name) != "" or net_name in paired:
+                return None
+            nets.append(net_name)
+        return (nets[0], nets[1]) if len(set(nets)) == 2 else None
+
+    def _selected_diff_pair_names(self) -> list[str]:
+        net_to_pair = {net: pair.name for pair in self.diff_channels for net in (pair.net_a, pair.net_b)}
+        names: list[str] = []
+        for item in self.channel_tree.selectedItems():
+            if item.isHidden():
+                continue
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(data, tuple) or len(data) != 2:
+                continue
+            kind, key = data
+            if kind == "diff":
+                names.append(str(key))
+            elif kind == "net" and str(key) in net_to_pair:
+                names.append(net_to_pair[str(key)])
+        return list(dict.fromkeys(names))
+
+    def _duplicate_net_names(self, net_names: list[str]) -> list[str]:
+        counts = Counter(record.net_name for record in self.inventory.net_records)
+        return sorted({name for name in net_names if counts[name] > 1})
+
+    def set_channels_active(self, net_names: list[str], active: bool) -> None:
+        if self._busy or not net_names:
+            return
+        duplicates = self._duplicate_net_names(net_names)
+        if duplicates:
+            QMessageBox.warning(self, "Channel Activation", f"Duplicate NET names cannot be edited unambiguously: {', '.join(duplicates)}")
+            self._populate_channel_tree(preserve_expansion=True)
+            return
+        records = self._net_record_map()
+        changed = 0
+        self._updating_channel_tree = True
+        try:
+            for name in dict.fromkeys(net_names):
+                record = records.get(name)
+                if record is None:
+                    continue
+                if self._effective_channel_active(name) != active:
+                    changed += 1
+                if active == record.selected:
+                    self.channel_activation_changes.pop(name, None)
+                else:
+                    self.channel_activation_changes[name] = active
+                item = self._channel_net_items.get(name)
+                if item is not None:
+                    item.setCheckState(0, Qt.CheckState.Checked if active else Qt.CheckState.Unchecked)
+                    self._style_channel_item(
+                        item, name in self.channel_activation_changes or name in self.channel_group_changes
+                    )
+        finally:
+            self._updating_channel_tree = False
+        self._refresh_channel_tree_states()
+        if changed:
+            self._sync_net_dependent_views()
+            state_text = "Activated" if active else "Deactivated"
+            self._append_status(f"{state_text} {changed} channel(s).")
+
+    def move_channels_to_group(self, net_names: list[str], target_group: str) -> None:
+        if self._busy or target_group not in {"", "PowerNets"}:
+            return
+        duplicates = self._duplicate_net_names(net_names)
+        if duplicates:
+            QMessageBox.warning(self, "Channel Group", f"Duplicate NET names cannot be edited unambiguously: {', '.join(duplicates)}")
+            return
+        records = self._net_record_map()
+        moved: list[str] = []
+        for name in dict.fromkeys(net_names):
+            record = records.get(name)
+            if record is None or record.group.lower() not in {"", "powernets"}:
+                continue
+            if self._effective_channel_group(name) == target_group:
+                continue
+            if target_group == record.group:
+                self.channel_group_changes.pop(name, None)
+            else:
+                self.channel_group_changes[name] = target_group
+            moved.append(name)
+        if not moved:
+            return
+        moved_set = set(moved)
+        removed_pairs = 0
+        if target_group == "PowerNets":
+            kept = [pair for pair in self.diff_channels if pair.net_a not in moved_set and pair.net_b not in moved_set]
+            removed_pairs = len(self.diff_channels) - len(kept)
+            self.diff_channels = kept
+        self._populate_channel_tree(preserve_expansion=True, expand_groups={target_group})
+        self._sync_net_dependent_views()
+        label = _channel_group_label(target_group)
+        extra = f" (ungrouped {removed_pairs} differential pair(s))" if removed_pairs else ""
+        self._append_status(f"Moved {len(moved)} channel(s) to {label}{extra}.")
+
+    def pair_channels_as_differential(self, net_a: str, net_b: str) -> None:
+        if self._busy:
+            return
+        if net_a == net_b:
+            QMessageBox.warning(self, "Differential Pair", "Select two different Signal channels to pair.")
+            return
+        duplicates = self._duplicate_net_names([net_a, net_b])
+        if duplicates:
+            QMessageBox.warning(self, "Differential Pair", f"Duplicate NET names cannot be paired unambiguously: {', '.join(duplicates)}")
+            return
+        records = self._net_record_map()
+        if net_a not in records or net_b not in records:
+            QMessageBox.warning(self, "Differential Pair", "Both channels must exist in .NetList.")
+            return
+        if self._effective_channel_group(net_a) != "" or self._effective_channel_group(net_b) != "":
+            QMessageBox.warning(self, "Differential Pair", "Only Signal channels can be paired as differential.")
+            return
+        paired = {net for pair in self.diff_channels for net in (pair.net_a, pair.net_b)}
+        if net_a in paired or net_b in paired:
+            QMessageBox.warning(self, "Differential Pair", "Selected channel already belongs to a differential pair.")
+            return
+        pair = DiffChannelRecord(name=format_diff_channel_name(net_a, net_b), net_a=net_a, net_b=net_b)
+        self.diff_channels.append(pair)
+        self._populate_channel_tree(preserve_expansion=True, expand_groups={""}, expand_pairs={pair.name})
+        self._append_status(f"Paired differential channel: {net_a} / {net_b}")
+
+    def ungroup_differential_pairs(self, pair_names: list[str]) -> None:
+        if self._busy or not pair_names:
+            return
+        targets = set(pair_names)
+        kept = [pair for pair in self.diff_channels if pair.name not in targets]
+        removed = len(self.diff_channels) - len(kept)
+        if not removed:
+            return
+        self.diff_channels = kept
+        self._populate_channel_tree(preserve_expansion=True, expand_groups={""})
+        self._append_status(f"Ungrouped {removed} differential pair(s).")
+
+    def revert_channel_changes(self) -> None:
+        if self._busy or not self._has_channel_changes():
+            return
+        self.channel_activation_changes.clear()
+        self.channel_group_changes.clear()
+        self.diff_channels = list(self.inventory.diff_channels)
+        self._populate_channel_tree(preserve_expansion=True)
+        self._sync_net_dependent_views()
+        self._append_status("Reverted pending channel activation, group, and differential changes.")
+
+    def _show_channel_context_menu(self, position) -> None:
+        if self._busy or not self.inventory.net_records:
+            return
+        clicked = self.channel_tree.itemAt(position)
+        if clicked is not None and not clicked.isSelected():
+            self.channel_tree.clearSelection()
+            clicked.setSelected(True)
+        visible_nets = self._visible_channel_names()
+        selected_nets = self._selected_channel_names()
+        clicked_data = clicked.data(0, Qt.ItemDataRole.UserRole) if clicked is not None else None
+        group_key = clicked_data[1] if isinstance(clicked_data, tuple) and clicked_data[0] == "group" else None
+        group_nets = self._visible_channel_names(group_key) if group_key is not None else []
+        can_move_pwr = any(self._effective_channel_group(name) == "" for name in selected_nets)
+        can_move_signal = any(self._effective_channel_group(name).lower() == "powernets" for name in selected_nets)
+        pair_candidates = self._diff_pair_candidates()
+        ungroup_pairs = self._selected_diff_pair_names()
+
+        menu = QMenu(self.channel_tree)
+        filtered = bool(self.channel_filter.text().strip())
+        scope = f"Visible ({len(visible_nets)})" if filtered else f"All ({len(visible_nets)})"
+        activate_all = menu.addAction(f"Activate {scope}")
+        activate_all.setEnabled(bool(visible_nets))
+        deactivate_all = menu.addAction(f"Deactivate {scope}")
+        deactivate_all.setEnabled(bool(visible_nets))
+        activate_group = deactivate_group = None
+        if group_key is not None:
+            group_label = _channel_group_label(group_key)
+            activate_group = menu.addAction(f"Activate Group: {group_label} ({len(group_nets)})")
+            activate_group.setEnabled(bool(group_nets))
+            deactivate_group = menu.addAction(f"Deactivate Group: {group_label} ({len(group_nets)})")
+            deactivate_group.setEnabled(bool(group_nets))
+        activate_sel = deactivate_sel = None
+        if selected_nets:
+            menu.addSeparator()
+            activate_sel = menu.addAction(f"Activate Selected ({len(selected_nets)})")
+            deactivate_sel = menu.addAction(f"Deactivate Selected ({len(selected_nets)})")
+        menu.addSeparator()
+        move_pwr = menu.addAction("Move to PWR")
+        move_pwr.setEnabled(can_move_pwr)
+        move_signal = menu.addAction("Move to Signal")
+        move_signal.setEnabled(can_move_signal)
+        menu.addSeparator()
+        pair_diff = menu.addAction("Pair as Differential")
+        pair_diff.setEnabled(pair_candidates is not None)
+        ungroup_diff = menu.addAction("Ungroup Differential")
+        ungroup_diff.setEnabled(bool(ungroup_pairs))
+        menu.addSeparator()
+        revert_action = menu.addAction("Revert Channel Changes")
+        revert_action.setEnabled(self._has_channel_changes())
+        expand_all = menu.addAction("Expand All")
+        collapse_all = menu.addAction("Collapse All")
+
+        chosen = menu.exec(self.channel_tree.viewport().mapToGlobal(position))
+        if chosen is None:
+            return
+        if chosen is activate_all:
+            self.set_channels_active(visible_nets, True)
+        elif chosen is deactivate_all:
+            self.set_channels_active(visible_nets, False)
+        elif chosen is activate_group:
+            self.set_channels_active(group_nets, True)
+        elif chosen is deactivate_group:
+            self.set_channels_active(group_nets, False)
+        elif chosen is activate_sel:
+            self.set_channels_active(selected_nets, True)
+        elif chosen is deactivate_sel:
+            self.set_channels_active(selected_nets, False)
+        elif chosen is move_pwr:
+            self.move_channels_to_group(selected_nets, "PowerNets")
+        elif chosen is move_signal:
+            self.move_channels_to_group(selected_nets, "")
+        elif chosen is pair_diff and pair_candidates is not None:
+            self.pair_channels_as_differential(*pair_candidates)
+        elif chosen is ungroup_diff:
+            self.ungroup_differential_pairs(ungroup_pairs)
+        elif chosen is revert_action:
+            self.revert_channel_changes()
+        elif chosen is expand_all:
+            self.channel_tree.expandAll()
+        elif chosen is collapse_all:
+            self.channel_tree.collapseAll()
+
     # ---- DC Setting workspace -------------------------------------------------
 
     def _set_dc_ground_options(self, ground_nets, net_names) -> None:
@@ -1104,7 +1816,7 @@ class MainWindow(QMainWindow):
         sorting_enabled = self.dc_table.isSortingEnabled()
         self.dc_table.setSortingEnabled(False)
         self.dc_table.setRowCount(0)
-        records = sorted(self.inventory.power_net_records, key=lambda record: record.net_name)
+        records = sorted(self._effective_power_net_records(), key=lambda record: record.net_name)
         self.dc_table.setRowCount(len(records))
         for row, record in enumerate(records):
             pending = self.dc_settings.get(record.net_name)
@@ -1202,10 +1914,11 @@ class MainWindow(QMainWindow):
             self._append_status("Select one or more channels before applying a DC setting.")
             return
         ground = self.dc_ground_combo.currentText().strip()
-        if not ground or ground not in self.inventory.net_names:
+        if not ground or ground not in self._effective_active_net_names():
             QMessageBox.warning(self, "DC Setting", f"Pairing P/G NET must be an active NET in .NetList: {ground or '(empty)'}")
             return
-        records = {record.net_name: record for record in self.inventory.power_net_records}
+        records = {record.net_name: record for record in self._effective_power_net_records()}
+        original_power = {record.net_name: record for record in self.inventory.power_net_records}
         queued: list[str] = []
         unchanged = skipped = 0
         for name in names:
@@ -1214,7 +1927,9 @@ class MainWindow(QMainWindow):
                 skipped += 1
                 continue
             voltage = float(voltage_for(name))
-            if record.selected and record.ground_net == ground and record.voltage == format_voltage(voltage):
+            orig = original_power.get(name)
+            if (orig is not None and name not in self.channel_group_changes
+                    and orig.selected and orig.ground_net == ground and orig.voltage == format_voltage(voltage)):
                 self.dc_settings.pop(name, None)  # identical to the file; nothing to write
                 unchanged += 1
                 continue
@@ -1539,9 +2254,14 @@ class MainWindow(QMainWindow):
         self.port_enabled_changes.clear()
         self.dc_settings.clear()
         self.vrm_sink_settings.clear()
+        self.channel_activation_changes.clear()
+        self.channel_group_changes.clear()
+        self.diff_channels = list(inventory.diff_channels)
         self._show_validation("", error=False)
         self.status_log.clear()
         self.populate_components()
+        self.channel_filter.clear()
+        self._populate_channel_tree()
         self._populate_port_refdes_table()
         self._populate_port_management_table()
         net_names = self._inventory_net_names(inventory)
@@ -1688,7 +2408,7 @@ class MainWindow(QMainWindow):
         return bool(
             self.replacements or self.refdes_component_changes or self.refdes_activation_status_changes
             or self.component_renames or self.component_clones or self._has_port_changes()
-            or self.dc_settings or self.vrm_sink_settings
+            or self.dc_settings or self.vrm_sink_settings or self._has_channel_changes()
         )
 
     def copy_settings_dialog(self) -> None:
@@ -1886,6 +2606,9 @@ class MainWindow(QMainWindow):
             port_enabled_changes=dict(self.port_enabled_changes),
             dc_settings=[self.dc_settings[name] for name in sorted(self.dc_settings)],
             vrm_sink_settings=self._queued_vrm_sink_settings(),
+            channel_activation_changes=dict(self.channel_activation_changes),
+            channel_group_changes=dict(self.channel_group_changes),
+            diff_channels=list(self.diff_channels) if self._has_diff_channel_changes() else None,
             inventory=self.inventory,
         )
         self._export_worker.moveToThread(self._export_thread)
@@ -2119,7 +2842,7 @@ class MainWindow(QMainWindow):
             self._update_generate_port_state()
             return
         if not reference:
-            options = [name for name in self.inventory.net_names if name not in targets]
+            options = [name for name in self._effective_active_net_names() if name not in targets]
             reference, accepted = QInputDialog.getItem(self, "Reference NET", "Select reference NET:", options, 0, False)
             if not accepted or not reference:
                 return
@@ -2149,6 +2872,8 @@ class MainWindow(QMainWindow):
                 refdes_records=self.refdes_records,
                 inventory=self.inventory,
                 revalidate_metadata=False,
+                effective_power_nets=self._effective_power_nets(),
+                effective_net_names=self._effective_active_net_names(),
             )
         except Exception as exc:
             self._append_status(f"Generate Port rejected: {exc}")
@@ -2940,6 +3665,15 @@ def _is_ambiguous_refdes_status_rows(
         value.casefold() in IMPORTABLE_ACTIVATION_STATUS_TOKENS and value.casefold() in known_components
         for value in status_like_values
     )
+
+
+def _channel_group_label(group: str) -> str:
+    lowered = group.lower()
+    if lowered == "powernets":
+        return "PWR"
+    if lowered == "groundnets":
+        return "GND"
+    return "Signal" if not group else group
 
 
 def _format_bytes(value: int) -> str:

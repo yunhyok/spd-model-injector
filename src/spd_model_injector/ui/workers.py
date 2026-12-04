@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, Signal, Slot
 
 from spd_model_injector.core.spd import (
     DcSetting,
+    DiffChannelRecord,
     PartialCktBlock,
     PortRequest,
     RefDesRecord,
@@ -53,6 +54,9 @@ class ExportWorker(QObject):
         port_enabled_changes: dict[str, bool] | None = None,
         dc_settings: list[DcSetting] | None = None,
         vrm_sink_settings: list[VrmSinkSetting] | None = None,
+        channel_activation_changes: dict[str, bool] | None = None,
+        channel_group_changes: dict[str, str] | None = None,
+        diff_channels: list[DiffChannelRecord] | None = None,
         inventory: SpdInventory | None = None,
     ) -> None:
         super().__init__()
@@ -70,6 +74,9 @@ class ExportWorker(QObject):
         self.port_enabled_changes = dict(port_enabled_changes or {})
         self.dc_settings = list(dc_settings or [])
         self.vrm_sink_settings = list(vrm_sink_settings or [])
+        self.channel_activation_changes = dict(channel_activation_changes or {})
+        self.channel_group_changes = dict(channel_group_changes or {})
+        self.diff_channels = None if diff_channels is None else list(diff_channels)
         self.inventory = inventory
 
     @Slot()
@@ -90,6 +97,9 @@ class ExportWorker(QObject):
                 port_enabled_changes=self.port_enabled_changes,
                 dc_settings=self.dc_settings,
                 vrm_sink_settings=self.vrm_sink_settings,
+                channel_activation_changes=self.channel_activation_changes,
+                channel_group_changes=self.channel_group_changes,
+                diff_channels=self.diff_channels,
                 inventory=self.inventory,
             )
             self.finished.emit(str(self.output_path))

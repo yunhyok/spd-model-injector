@@ -72,15 +72,17 @@ def test_main_window_places_refdes_list_in_right_side_work_area() -> None:
     assert [tabs.tabText(i) for i in range(tabs.count())] == ["Model & RefDes", "Port Generation", "DC Setting", "VRM/Sink Setting"]
     assert work_splitter is not None
     assert work_splitter.orientation() == Qt.Orientation.Horizontal
-    assert work_splitter.count() == 2
+    assert work_splitter.count() == 3
     assert port_splitter is not None
     assert port_splitter.orientation() == Qt.Orientation.Horizontal
     assert port_splitter.count() == 2
     assert port_splitter.sizes()[0] >= port_splitter.sizes()[1]
     assert work_splitter.widget(0).findChild(type(window.editor)) is window.editor
     assert work_splitter.widget(1).findChild(type(window.refdes_table)) is window.refdes_table
+    assert work_splitter.widget(2).findChild(type(window.channel_tree)) is window.channel_tree
     assert window.status_log.parent() is not work_splitter.widget(0)
     assert window.status_log.parent() is not work_splitter.widget(1)
+    assert window.status_log.parent() is not work_splitter.widget(2)
     menu_actions = window.menuBar().actions()
     assert [action.text() for action in menu_actions] == ["File", "Edit", "Model", "Port", "DC", "VRM/Sink", "View", "Help"]
     assert [action.text() for action in menu_actions[0].menu().actions()] == [

@@ -11,6 +11,7 @@ The app scans `.PartialCkt` / `.EndPartialCkt` blocks, lets you select a compone
 - List `.PartialCkt` components with detected `ExtNode` port counts.
 - Export an existing embedded SPICE model to a standalone `.mod` file.
 - Show RefDes records for all selected components from `.Connect` lines.
+- Inspect and edit `.NetList` channel activation (`PWR`, `GND`, `Signal`, and `.DiffChannels` pairs) in the `CHANNEL LIST` panel beside `REFDES LIST`, with search filtering, context-menu Activate/Deactivate All, `PWR` ↔ `Signal` reassignment, and differential pair grouping/ungrouping.
 - Display RefDes activation status as `Automatic`, `Enabled`, `Disabled`, or `Unknown`.
 - Export all RefDes records to an Excel `.xlsx` file with component, RefDes name, activation status, and representative NET name (recognizing power NETs on 2-pin decaps regardless of whether pin 1 or pin 2 is wired to ground).
 - Paste or drag-and-drop `.mod` / `.txt` SPICE model text.
@@ -27,6 +28,16 @@ The app scans `.PartialCkt` / `.EndPartialCkt` blocks, lets you select a compone
 - Queue PowerDC DC settings (`Voltage` and pairing `GroundNet`) per Power NET channel, with search, multi-selection, and voltage auto-fill from the NET name.
 - Change the properties of VRMs and Sinks already defined in the SPD (`NominalVoltage`, `SenseVoltage`, `OutputCurrent`, `Current`, `Model`, ...) for many rows at once, with search and multi-selection.
 - Write output as UTF-8 with LF line endings.
+
+## Channel Activation, Grouping, and Differential Pairs (0.13.0)
+
+The `CHANNEL LIST` panel beside `REFDES LIST` in `Model & RefDes` mirrors PowerSI's Net Manager grouping:
+
+- Channels from `.NetList` are grouped under `PWR` (`PowerNets`), `GND` (`GroundNets`), and `Signal` (plus any custom groups present in the SPD). Differential pairs from `.DiffChannels` appear under `Signal` as `[Diff] <NetA> / <NetB>` with both member nets beneath them.
+- Search filters by channel name or differential pair name (matching either member shows the pair and both legs).
+- Checkboxes toggle channel activation (`::Unselected`) per net, per differential pair, or per group (visible items only when filtered).
+- Right-click the channel list for **Activate/Deactivate All** (or **Visible** when filtered), **Activate/Deactivate Group**, **Activate/Deactivate Selected**, **Move to PWR** / **Move to Signal**, **Pair as Differential** (when two unpaired Signal channels are selected), **Ungroup Differential**, and **Revert Channel Changes**.
+- Moving a `PWR` channel to `Signal` strips PowerDC `Voltage`/`GroundNet` attributes and updates the `-> PowerNets` group leader automatically; moving a paired Signal channel to `PWR` ungroups its differential pair.
 
 ## Copy settings from another SPD (0.12.0)
 

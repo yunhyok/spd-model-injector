@@ -127,6 +127,33 @@ class PowerNetRecord:
 
 
 @dataclass(frozen=True)
+class NetRecord:
+    """One named NET line in .NetList (Signal ``""``, ``GroundNets``, ``PowerNets``, or other group)."""
+
+    net_name: str
+    group: str
+    selected: bool
+    voltage: str
+    ground_net: str
+    line_start_offset: int
+    line_end_offset: int
+    line: str
+
+
+@dataclass(frozen=True)
+class DiffChannelRecord:
+    """One differential pair entry in ``.DiffChannels``."""
+
+    name: str
+    net_a: str
+    net_b: str
+
+
+def format_diff_channel_name(net_a: str, net_b: str) -> str:
+    return f"Diff_Channel_{net_a}_$_{net_b}"
+
+
+@dataclass(frozen=True)
 class DcSetting:
     """PowerDC pairing queued by the UI: ``Voltage = V GroundNet = G`` on one power NET."""
 
@@ -174,6 +201,13 @@ class SpdInventory:
     net_names: tuple[str, ...] = ()
     power_nets: tuple[str, ...] = ()
     power_net_records: tuple[PowerNetRecord, ...] = ()
+    net_records: tuple[NetRecord, ...] = ()
+    netlist_section_start_offset: int | None = None
+    netlist_section_end_offset: int | None = None
+    diff_channels: tuple[DiffChannelRecord, ...] = ()
+    diff_section_start_offset: int | None = None
+    diff_section_end_offset: int | None = None
+    diff_insertion_offset: int | None = None
     vrm_sink_records: tuple[VrmSinkRecord, ...] = ()
     source_signature: tuple[int, int, int, int] | None = None
     refdes_by_component: dict[str, list[RefDesRecord]] = field(init=False)
@@ -393,6 +427,8 @@ def validate_port_requests(
     refdes_records: Sequence[RefDesRecord] | None = None,
     inventory: SpdInventory | None = None,
     revalidate_metadata: bool = True,
+    effective_power_nets: Sequence[str] | None = None,
+    effective_net_names: Sequence[str] | None = None,
 ) -> list[tuple[PortRequest, RefDesRecord, tuple[str, ...], tuple[str, ...]]]:
     """Validate and resolve requests without touching the output file."""
     inv = inventory or scan_spd_inventory(source_path)
@@ -414,7 +450,8 @@ def validate_port_requests(
             r"^\.EndPort(?:\s|$)", port_end, re.IGNORECASE
         ):
             raise ValueError("Stale or malformed .Port section metadata.")
-    known_nets = set(inv.net_names)
+    active_power = set(inv.power_nets if effective_power_nets is None else effective_power_nets)
+    known_nets = set(inv.net_names if effective_net_names is None else effective_net_names)
     for request in requests:
         key = (request.instance, request.target_net)
         if key in existing or key in seen:
@@ -423,7 +460,7 @@ def validate_port_requests(
             raise ValueError("Target and reference NET are required.")
         if request.target_net == request.reference_net:
             raise ValueError("Target and reference NET must differ.")
-        if request.target_net not in inv.power_nets:
+        if request.target_net not in active_power:
             raise ValueError("Target NET is not an active PowerNets member.")
         if request.reference_net not in known_nets:
             raise ValueError("Reference NET is not present in .NetList.")
@@ -462,7 +499,11 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
         return {"port_section_start_offset": None, "port_section_end_offset": None,
                 "port_insertion_offset": None, "existing_port_keys": (), "max_port_number": 0,
                 "port_records": (), "ground_nets": (), "all_ground_nets": (), "net_names": (),
-                "power_nets": (), "power_net_records": (), "vrm_sink_records": ()}
+                "power_nets": (), "power_net_records": (), "net_records": (),
+                "netlist_section_start_offset": None, "netlist_section_end_offset": None,
+                "diff_channels": (), "diff_section_start_offset": None,
+                "diff_section_end_offset": None, "diff_insertion_offset": None,
+                "vrm_sink_records": ()}
     def marker_offsets(data: mmap.mmap, marker: bytes) -> list[int]:
         found: list[int] = []
         pos = 0
@@ -504,11 +545,19 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                         properties=tuple((key, value) for key, value in properties if key.lower() != "name"),
                         line_start_offset=line_start, line_end_offset=line_end, line=line,
                     ))
-        marker_candidates = {
-            match.start() for match in re.finditer(rb"(?im)^[ \t]*\.(?:End)?(?:Port|NetList)(?:[ \t\r\n]|$)", data)
-            if not any(block.block_start_offset <= match.start() < block.block_end_offset for block in blocks)
-        }
+        diff_starts = marker_offsets(data, b".DiffChannels")
+        diff_ends = marker_offsets(data, b".EndDiffChannels")
+        marker_candidates: set[int] = set()
+        diff_candidates: set[int] = set()
+        for match in re.finditer(rb"(?im)^[ \t]*\.(?:End)?(?:Port|NetList|DiffChannels)(?:[ \t\r\n]|$)", data):
+            if any(block.block_start_offset <= match.start() < block.block_end_offset for block in blocks):
+                continue
+            if b"diffchannels" in match.group(0).lower():
+                diff_candidates.add(match.start())
+            else:
+                marker_candidates.add(match.start())
         noncanonical_markers = marker_candidates != set(ports + end_ports + nets + end_nets)
+        diff_noncanonical = diff_candidates != set(diff_starts + diff_ends)
         invalid = noncanonical_markers or len(ports) != 1 or len(end_ports) != 1 or end_ports[0] <= ports[0]
         start = ports[0] if ports else None
         end_marker = end_ports[0] if end_ports else None
@@ -579,6 +628,13 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
         ground_nets: list[str] = []
         all_ground_nets: list[str] = []
         power_net_records: list[PowerNetRecord] = []
+        net_records: list[NetRecord] = []
+        netlist_start: int | None = None
+        netlist_end: int | None = None
+        diff_channels: list[DiffChannelRecord] = []
+        diff_start: int | None = None
+        diff_end: int | None = None
+        diff_insertion: int | None = None
         insertion = None if invalid else end_marker
         if len(nets) == 1 and len(end_nets) == 1 and end_nets[0] > nets[0]:
             if not ports and not end_ports and not noncanonical_markers:
@@ -589,10 +645,11 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                     comment_end = data.find(b"\n", comments[0], nets[0])
                     if comment_end >= 0:
                         insertion = comment_end + 1
-            # Walk NetList lines by byte offset so DC settings can rewrite a line in place.
+            # Walk NetList lines by byte offset so DC / channel edits can rewrite cleanly.
             group: str | None = None
             header_end = data.find(b"\n", nets[0], end_nets[0])
             cursor = end_nets[0] if header_end < 0 else header_end + 1
+            netlist_start, netlist_end = cursor, end_nets[0]
             while cursor < end_nets[0]:
                 next_line = data.find(b"\n", cursor, end_nets[0])
                 line_end = end_nets[0] if next_line < 0 else next_line + 1
@@ -617,24 +674,67 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                             power_nets.append(raw_net)
                         if group.lower() == "groundnets" and raw_net not in ground_nets:
                             ground_nets.append(raw_net)
-                elif group and group.lower() in {"powernets", "groundnets"}:
+                else:
                     raw_net = _net_token_name(first_token)
-                    if raw_net and selected:
+                    # Standalone PowerNets/GroundNets color declarations precede all -> groups.
+                    if group is None and raw_net.lower() in {"powernets", "groundnets"}:
+                        continue
+                    if group and group.lower() in {"powernets", "groundnets"} and raw_net and selected:
                         if raw_net not in net_names:
                             net_names.append(raw_net)
                         target_group = power_nets if group.lower() == "powernets" else ground_nets
                         if raw_net not in target_group:
                             target_group.append(raw_net)
-                else:
+                if not raw_net:
                     continue
-                if raw_net and group.lower() == "groundnets" and raw_net not in all_ground_nets:
+                effective_group = group or ""
+                voltage = _net_attribute(line, "Voltage")
+                ground_net = _net_attribute(line, "GroundNet")
+                net_records.append(NetRecord(
+                    net_name=raw_net, group=effective_group, selected=selected,
+                    voltage=voltage, ground_net=ground_net,
+                    line_start_offset=line_start, line_end_offset=line_end, line=line,
+                ))
+                if effective_group.lower() == "groundnets" and raw_net not in all_ground_nets:
                     all_ground_nets.append(raw_net)
-                if raw_net and group.lower() == "powernets":
+                if effective_group.lower() == "powernets":
                     power_net_records.append(PowerNetRecord(
                         net_name=raw_net, selected=selected,
-                        voltage=_net_attribute(line, "Voltage"), ground_net=_net_attribute(line, "GroundNet"),
+                        voltage=voltage, ground_net=ground_net,
                         line_start_offset=line_start, line_end_offset=line_end, line=line,
                     ))
+
+        if not diff_noncanonical and len(diff_starts) == 1 and len(diff_ends) == 1 and diff_ends[0] > diff_starts[0]:
+            diff_start = diff_starts[0]
+            diff_end_nl = data.find(b"\n", diff_ends[0])
+            diff_end = len(data) if diff_end_nl < 0 else diff_end_nl + 1
+            diff_hdr_nl = data.find(b"\n", diff_start, diff_ends[0])
+            cursor = diff_ends[0] if diff_hdr_nl < 0 else diff_hdr_nl + 1
+            while cursor < diff_ends[0]:
+                next_line = data.find(b"\n", cursor, diff_ends[0])
+                line_end = diff_ends[0] if next_line < 0 else next_line + 1
+                stripped = _strip_newline(bytes(data[cursor:line_end]).decode("utf-8", errors="replace")).strip()
+                cursor = line_end
+                if not stripped or stripped.startswith("*"):
+                    continue
+                pair_match = re.fullmatch(r'(\S+)\s+"([^"]+)"\s+"([^"]+)"', stripped)
+                if pair_match:
+                    diff_channels.append(DiffChannelRecord(
+                        name=pair_match.group(1), net_a=pair_match.group(2), net_b=pair_match.group(3),
+                    ))
+        elif not diff_noncanonical and not diff_starts and not diff_ends:
+            diff_comments = marker_offsets(data, b"* DiffChannel description lines")
+            if len(diff_comments) == 1:
+                comment_nl = data.find(b"\n", diff_comments[0])
+                diff_insertion = len(data) if comment_nl < 0 else comment_nl + 1
+            elif len(end_nets) == 1:
+                end_net_nl = data.find(b"\n", end_nets[0])
+                after_net = len(data) if end_net_nl < 0 else end_net_nl + 1
+                # Keep NetListFlag attached directly below .EndNetList when present.
+                if after_net < len(data) and data[after_net:after_net + 11].lower() == b"netlistflag":
+                    flag_nl = data.find(b"\n", after_net)
+                    after_net = len(data) if flag_nl < 0 else flag_nl + 1
+                diff_insertion = after_net
     return {"port_section_start_offset": start, "port_section_end_offset": end,
             "port_insertion_offset": insertion,
             "existing_port_keys": tuple(dict.fromkeys(keys)), "max_port_number": max_number,
@@ -642,6 +742,11 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
             "ground_nets": tuple(ground_nets), "all_ground_nets": tuple(all_ground_nets),
             "net_names": tuple(net_names),
             "power_nets": tuple(power_nets), "power_net_records": tuple(power_net_records),
+            "net_records": tuple(net_records),
+            "netlist_section_start_offset": netlist_start, "netlist_section_end_offset": netlist_end,
+            "diff_channels": tuple(diff_channels),
+            "diff_section_start_offset": diff_start, "diff_section_end_offset": diff_end,
+            "diff_insertion_offset": diff_insertion,
             "vrm_sink_records": tuple(vrm_sink_records)}
 
 
@@ -662,9 +767,11 @@ def _validate_port_metadata(path: Path, inventory: SpdInventory) -> None:
         raise ValueError("Duplicate Port names make Port mutation ambiguous.")
     for name in ("port_section_start_offset", "port_section_end_offset", "port_insertion_offset",
                  "existing_port_keys", "port_records", "max_port_number", "ground_nets", "net_names", "power_nets",
-                 "power_net_records", "vrm_sink_records"):
+                 "power_net_records", "net_records", "netlist_section_start_offset", "netlist_section_end_offset",
+                 "diff_channels", "diff_section_start_offset", "diff_section_end_offset", "diff_insertion_offset",
+                 "vrm_sink_records"):
         if getattr(inventory, name) != fresh[name]:
-            raise ValueError("SPD metadata changed since scan; reload before exporting Port, DC or VRM/Sink changes.")
+            raise ValueError("SPD metadata changed since scan; reload before exporting Port, DC, Channel or VRM/Sink changes.")
 
 
 _VOLTAGE_NAME_PATTERNS = (
@@ -703,6 +810,162 @@ def _apply_dc_setting(line: str, voltage: float, ground_net: str) -> str:
     line = re.sub(r"::Unselected(?=\|\||\s|$)", "", line, flags=re.IGNORECASE)
     line = re.sub(r"\s+(?:Voltage|GroundNet)\s*=\s*\S+", "", line, flags=re.IGNORECASE)
     return f"{line.rstrip()} Voltage = {format_voltage(voltage)} GroundNet = {ground_net}"
+
+
+def _parse_net_line_parts(line: str) -> tuple[str, str, str, bool]:
+    """Extract ``(indent, pipe_flags, rest_attributes, was_arrow)`` from a .NetList member line."""
+    arrow = re.match(r"^(\s*)(\S+)\s*->\s*(\S+)(.*)$", line)
+    if arrow:
+        indent, net_tok, group_tok, rest = arrow.groups()
+        flags = ""
+        for tok in (net_tok, group_tok):
+            cleaned = re.sub(r"::Unselected(?=::|\|\||$)", "", tok, flags=re.IGNORECASE)
+            _, sep, tail = cleaned.partition("||")
+            if sep and f"||{tail}" not in flags:
+                flags += f"||{tail}"
+        return indent, flags, rest, True
+    match = re.match(r"^(\s*)(\S+)(.*)$", line)
+    if not match:
+        raise ValueError(f"Malformed .NetList line: {line}")
+    indent, net_tok, rest = match.groups()
+    cleaned = re.sub(r"::Unselected(?=::|\|\||$)", "", net_tok, flags=re.IGNORECASE)
+    _, sep, tail = cleaned.partition("||")
+    return indent, (f"||{tail}" if sep else ""), rest, False
+
+
+def _format_net_line(
+    indent: str,
+    net_name: str,
+    group: str,
+    *,
+    is_group_first: bool,
+    selected: bool,
+    flags: str,
+    rest: str,
+) -> str:
+    unselected = "" if selected else "::Unselected"
+    if group and is_group_first:
+        return f"{indent}{net_name} -> {group}{unselected}{flags}{rest}"
+    return f"{indent}{net_name}{unselected}{flags}{rest}"
+
+
+def _set_net_line_selected(line: str, selected: bool) -> str:
+    """Toggle ``::Unselected`` on one .NetList line without altering its group or attributes."""
+    if selected:
+        return re.sub(r"::Unselected(?=\|\||::|\s|$)", "", line, flags=re.IGNORECASE)
+    if "::unselected" in line.casefold():
+        return line
+    arrow = re.match(r"^(\s*\S+\s*->\s*)(\S+)(.*)$", line)
+    if arrow:
+        prefix, group_tok, rest = arrow.groups()
+        base, sep, flags = group_tok.partition("||")
+        return f"{prefix}{base}::Unselected{sep}{flags}{rest}"
+    match = re.match(r"^(\s*)(\S+)(.*)$", line)
+    if not match:
+        raise ValueError(f"Malformed .NetList line: {line}")
+    indent, net_tok, rest = match.groups()
+    base, sep, flags = net_tok.partition("||")
+    return f"{indent}{base}::Unselected{sep}{flags}{rest}"
+
+
+def _rebuild_netlist_section(
+    source: Path,
+    inv: SpdInventory,
+    activation_changes: Mapping[str, bool],
+    group_changes: Mapping[str, str],
+    dc_by_net: Mapping[str, DcSetting],
+) -> str:
+    """Rebuild the .NetList body when any NET moves between Signal and PowerNets."""
+    assert inv.netlist_section_start_offset is not None and inv.netlist_section_end_offset is not None
+    with source.open("rb") as handle:
+        handle.seek(inv.netlist_section_start_offset)
+        body = _normalize_newlines(handle.read(inv.netlist_section_end_offset - inv.netlist_section_start_offset).decode("utf-8", errors="replace"))
+    records_by_name = {record.net_name: record for record in inv.net_records}
+    preamble: list[str] = []
+    group_order: list[str] = [""]
+    buckets: dict[str, list[tuple[str, object, bool]]] = {"": []}
+    current_group: str | None = None
+
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("*"):
+            if current_group is None:
+                preamble.append(line)
+            else:
+                buckets[current_group].append(("raw", line, False))
+            continue
+        first_token = stripped.split(None, 1)[0]
+        if first_token.startswith(("::", "||")) or re.match(r"^(?:RiseTime|%Coupling)\s*=", stripped, re.IGNORECASE):
+            if current_group is None:
+                preamble.append(line)
+            else:
+                buckets[current_group].append(("raw", line, False))
+            continue
+        arrow = re.match(r"^\s*(\S+)\s*->\s*(\S+)", line)
+        if arrow:
+            raw_net, grp = _net_token_name(arrow.group(1)), _net_token_name(arrow.group(2))
+            current_group = grp
+        else:
+            raw_net = _net_token_name(first_token)
+            if not current_group and raw_net.lower() in {"powernets", "groundnets"}:
+                if current_group is None:
+                    preamble.append(line)
+                else:
+                    buckets[""].append(("raw", line, False))
+                continue
+            current_group = current_group or ""
+        if current_group not in buckets:
+            group_order.append(current_group)
+            buckets[current_group] = []
+        buckets[current_group].append(("net", records_by_name[raw_net], bool(arrow)))
+
+    # Relocate moved nets in original order into their target group buckets.
+    moved_entries: dict[str, list[tuple[str, object, bool]]] = {}
+    for grp in list(group_order):
+        kept: list[tuple[str, object, bool]] = []
+        for entry in buckets[grp]:
+            if entry[0] == "net" and entry[1].net_name in group_changes:
+                target_grp = group_changes[entry[1].net_name]
+                moved_entries.setdefault(target_grp, []).append(entry)
+            else:
+                kept.append(entry)
+        buckets[grp] = kept
+    for target_grp, entries in moved_entries.items():
+        if target_grp not in buckets:
+            group_order.append(target_grp)
+            buckets[target_grp] = []
+        buckets[target_grp].extend(entries)
+
+    output_lines = list(preamble)
+    for grp in group_order:
+        seen_first_net = False
+        for kind, payload, was_arrow in buckets[grp]:
+            if kind == "raw":
+                output_lines.append(str(payload))
+                continue
+            record = payload
+            assert isinstance(record, NetRecord)
+            is_first = not seen_first_net
+            seen_first_net = True
+            moved = record.net_name in group_changes
+            dc = dc_by_net.get(record.net_name)
+            act_changed = record.net_name in activation_changes
+            effective_selected = True if dc is not None else activation_changes.get(record.net_name, record.selected)
+            arrow_changed = (bool(grp) and is_first) != was_arrow
+            if not moved and not act_changed and dc is None and not arrow_changed:
+                output_lines.append(record.line)
+                continue
+            indent, flags, rest, _ = _parse_net_line_parts(record.line)
+            if moved and grp == "":
+                rest = re.sub(r"\s+(?:Voltage|GroundNet)\s*=\s*\S+", "", rest, flags=re.IGNORECASE)
+            rendered = _format_net_line(
+                indent, record.net_name, grp,
+                is_group_first=is_first, selected=effective_selected, flags=flags, rest=rest,
+            )
+            if dc is not None:
+                rendered = _apply_dc_setting(rendered, float(dc.voltage), dc.ground_net)
+            output_lines.append(rendered)
+    return ("\n".join(output_lines) + "\n") if output_lines else ""
 
 
 _PROPERTY_RE = re.compile(r'(\w+)\s*=\s*("[^"]*"|\S+)')
@@ -844,6 +1107,9 @@ def write_spd_with_replacements(
     port_enabled_changes: Mapping[str, bool] | None = None,
     dc_settings: Sequence[DcSetting] | None = None,
     vrm_sink_settings: Sequence[VrmSinkSetting] | None = None,
+    channel_activation_changes: Mapping[str, bool] | None = None,
+    channel_group_changes: Mapping[str, str] | None = None,
+    diff_channels: Sequence[DiffChannelRecord] | None = None,
     inventory: SpdInventory | None = None,
 ) -> None:
     """Write a new SPD, replacing selected bodies and component identities."""
@@ -961,9 +1227,14 @@ def write_spd_with_replacements(
     enabled_changes = dict(port_enabled_changes or {})
     dc_list = list(dc_settings or ())
     vrm_list = list(vrm_sink_settings or ())
-    inv = inventory or (
-        scan_spd_inventory(source) if port_requests or deletion_names or enabled_changes or dc_list or vrm_list else None
+    act_changes = dict(channel_activation_changes or {})
+    grp_changes = dict(channel_group_changes or {})
+    diff_list = None if diff_channels is None else tuple(diff_channels)
+    needs_inv = bool(
+        port_requests or deletion_names or enabled_changes or dc_list or vrm_list
+        or act_changes or grp_changes or diff_list is not None
     )
+    inv = inventory or (scan_spd_inventory(source) if needs_inv else None)
     if inv is not None:
         _validate_port_metadata(source, inv)
         records = {record.name: record for record in inv.port_records}
@@ -985,10 +1256,63 @@ def write_spd_with_replacements(
                 record.header_end_offset,
             )
 
+    nets_by_name: dict[str, list[NetRecord]] = {}
+    if inv is not None:
+        for record in inv.net_records:
+            nets_by_name.setdefault(record.net_name, []).append(record)
+    for net_name, selected in act_changes.items():
+        if type(selected) is not bool:
+            raise ValueError(f"Channel activation value must be boolean: {net_name}")
+        matches = nets_by_name.get(net_name, [])
+        if not matches:
+            raise ValueError(f"Unknown NET in .NetList: {net_name}")
+        if len(matches) > 1:
+            raise ValueError(f"Duplicate .NetList entries make channel activation ambiguous: {net_name}")
+    for net_name, new_group in grp_changes.items():
+        if new_group not in {"", "PowerNets"}:
+            raise ValueError(f"Unsupported channel group target for {net_name}: {new_group}")
+        matches = nets_by_name.get(net_name, [])
+        if not matches:
+            raise ValueError(f"Unknown NET in .NetList: {net_name}")
+        if len(matches) > 1:
+            raise ValueError(f"Duplicate .NetList entries make group change ambiguous: {net_name}")
+        if matches[0].group.lower() not in {"", "powernets"}:
+            raise ValueError(f"Only Signal and PowerNets channels can change group: {net_name}")
+    act_changes = {name: selected for name, selected in act_changes.items() if nets_by_name[name][0].selected != selected}
+    grp_changes = {name: grp for name, grp in grp_changes.items() if nets_by_name[name][0].group != grp}
+    if inv is not None and grp_changes and diff_list is None:
+        promoted = {name for name, grp in grp_changes.items() if grp != ""}
+        for pair in inv.diff_channels:
+            if pair.net_a in promoted or pair.net_b in promoted:
+                raise ValueError(f"Differential pair members must be Signal NETs: {pair.name}")
+
+    dc_by_net: dict[str, DcSetting] = {}
+    effective_power_nets: tuple[str, ...] | None = None
+    effective_active_nets: tuple[str, ...] | None = None
+    if inv is not None and (act_changes or grp_changes or dc_list or diff_list is not None):
+        dc_target_names = {setting.net_name for setting in dc_list}
+        eff_group = {r.net_name: grp_changes.get(r.net_name, r.group) for r in inv.net_records}
+        eff_selected = {
+            r.net_name: (True if r.net_name in dc_target_names else act_changes.get(r.net_name, r.selected))
+            for r in inv.net_records
+        }
+        effective_power_nets = tuple(dict.fromkeys(
+            r.net_name for r in inv.net_records
+            if eff_group[r.net_name].lower() == "powernets" and eff_selected[r.net_name]
+        ))
+        active_set = set(inv.net_names)
+        for r in inv.net_records:
+            if eff_selected[r.net_name] and eff_group[r.net_name]:
+                active_set.add(r.net_name)
+            else:
+                active_set.discard(r.net_name)
+        effective_active_nets = tuple(sorted(active_set))
+
     if port_requests:
         assert inv is not None
         resolved = validate_port_requests(
-            source, port_requests, refdes_records=refdes_records, inventory=inv, revalidate_metadata=False
+            source, port_requests, refdes_records=refdes_records, inventory=inv, revalidate_metadata=False,
+            effective_power_nets=effective_power_nets, effective_net_names=effective_active_nets,
         )
         port_lines: list[str] = []
         for index, (request, record, target_tokens, reference_tokens) in enumerate(resolved, start=inv.max_port_number + 1):
@@ -1014,18 +1338,14 @@ def write_spd_with_replacements(
 
     if dc_list:
         assert inv is not None
-        power_records: dict[str, list[PowerNetRecord]] = {}
-        for record in inv.power_net_records:
-            power_records.setdefault(record.net_name, []).append(record)
-        known_nets = set(inv.net_names)
-        seen_nets: set[str] = set()
+        known_nets = set(inv.net_names if effective_active_nets is None else effective_active_nets)
         for setting in dc_list:
-            matches = power_records.get(setting.net_name, [])
+            matches = [r for r in nets_by_name.get(setting.net_name, []) if grp_changes.get(r.net_name, r.group).lower() == "powernets"]
             if not matches:
                 raise ValueError(f"Unknown power NET: {setting.net_name}")
-            if len(matches) > 1:
+            if len(matches) > 1 or len(nets_by_name.get(setting.net_name, [])) > 1:
                 raise ValueError(f"Duplicate .NetList entries make DC setting ambiguous: {setting.net_name}")
-            if setting.net_name in seen_nets:
+            if setting.net_name in dc_by_net:
                 raise ValueError(f"Duplicate DC setting: {setting.net_name}")
             if not setting.ground_net or any(char.isspace() for char in setting.ground_net):
                 raise ValueError("Pairing P/G NET is required.")
@@ -1035,12 +1355,65 @@ def write_spd_with_replacements(
                 raise ValueError(f"Pairing P/G NET is not present in .NetList: {setting.ground_net}")
             if isinstance(setting.voltage, bool) or not math.isfinite(float(setting.voltage)):
                 raise ValueError(f"Voltage must be a finite number: {setting.net_name}")
-            seen_nets.add(setting.net_name)
-            record = matches[0]
-            replacement_by_offset[record.line_start_offset] = (
-                _apply_dc_setting(record.line, float(setting.voltage), setting.ground_net) + "\n",
-                record.line_end_offset,
-            )
+            dc_by_net[setting.net_name] = setting
+
+    if grp_changes:
+        assert inv is not None
+        if inv.netlist_section_start_offset is None or inv.netlist_section_end_offset is None:
+            raise ValueError("SPD has no safe .NetList/.EndNetList section.")
+        rebuilt_netlist = _rebuild_netlist_section(source, inv, act_changes, grp_changes, dc_by_net)
+        replacement_by_offset[inv.netlist_section_start_offset] = (rebuilt_netlist, inv.netlist_section_end_offset)
+    elif act_changes or dc_by_net:
+        for net_name in dict.fromkeys((*act_changes, *dc_by_net)):
+            record = nets_by_name[net_name][0]
+            if net_name in dc_by_net:
+                setting = dc_by_net[net_name]
+                updated = _apply_dc_setting(record.line, float(setting.voltage), setting.ground_net)
+            else:
+                updated = _set_net_line_selected(record.line, act_changes[net_name])
+            replacement_by_offset[record.line_start_offset] = (updated + "\n", record.line_end_offset)
+
+    if diff_list is not None:
+        assert inv is not None
+        seen_diff_names: set[str] = set()
+        seen_diff_nets: set[str] = set()
+        for pair in diff_list:
+            for token in (pair.name, pair.net_a, pair.net_b):
+                if not token or any(char.isspace() for char in token) or '"' in token:
+                    raise ValueError(f"Invalid differential pair token: {token or '(empty)'}")
+            if pair.net_a == pair.net_b:
+                raise ValueError(f"Differential pair must reference two distinct NETs: {pair.net_a}")
+            if pair.name in seen_diff_names:
+                raise ValueError(f"Duplicate differential pair name: {pair.name}")
+            seen_diff_names.add(pair.name)
+            for net_name in (pair.net_a, pair.net_b):
+                matches = nets_by_name.get(net_name, [])
+                if not matches:
+                    raise ValueError(f"Differential pair references unknown NET: {net_name}")
+                if len(matches) > 1:
+                    raise ValueError(f"Duplicate .NetList entries make differential pair ambiguous: {net_name}")
+                if grp_changes.get(net_name, matches[0].group) != "":
+                    raise ValueError(f"Differential pair members must be Signal NETs: {net_name}")
+                if net_name in seen_diff_nets:
+                    raise ValueError(f"NET belongs to more than one differential pair: {net_name}")
+                seen_diff_nets.add(net_name)
+        if diff_list != inv.diff_channels:
+            diff_body = "".join(f'{pair.name} "{pair.net_a}" "{pair.net_b}"\n' for pair in diff_list)
+            if inv.diff_section_start_offset is not None and inv.diff_section_end_offset is not None:
+                diff_text = f".DiffChannels\n{diff_body}.EndDiffChannels\n" if diff_list else ""
+                replacement_by_offset[inv.diff_section_start_offset] = (diff_text, inv.diff_section_end_offset)
+            elif diff_list:
+                if inv.diff_insertion_offset is None:
+                    raise ValueError("SPD has no safe .DiffChannels location.")
+                with source.open("rb") as handle:
+                    peek_start = max(0, inv.diff_insertion_offset - 64)
+                    handle.seek(peek_start)
+                    before = handle.read(inv.diff_insertion_offset - peek_start)
+                leading_nl = "" if (not before or before.endswith((b"\n", b"\r"))) else "\n"
+                last_line = _normalize_newlines(before.decode("utf-8", errors="replace")).rstrip("\n").rsplit("\n", 1)[-1].strip()
+                header = "" if last_line == "* DiffChannel description lines" else "\n* DiffChannel description lines\n"
+                diff_text = f"{leading_nl}{header}.DiffChannels\n{diff_body}.EndDiffChannels\n"
+                replacement_by_offset[inv.diff_insertion_offset] = (diff_text, inv.diff_insertion_offset)
 
     if vrm_list:
         assert inv is not None
