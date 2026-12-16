@@ -35,7 +35,7 @@ The `CHANNEL LIST` panel beside `REFDES LIST` in `Model & RefDes` mirrors PowerS
 
 - Channels from `.NetList` are grouped under `PWR` (`PowerNets`), `GND` (`GroundNets`), and `Signal` (plus any custom groups present in the SPD). Differential pairs from `.DiffChannels` appear under `Signal` as `[Diff] <NetA> / <NetB>` with both member nets beneath them.
 - Search filters by channel name or differential pair name (matching either member shows the pair and both legs).
-- Checkboxes toggle channel activation (`::Unselected`) per net, per differential pair, or per group (visible items only when filtered).
+- Checkboxes toggle channel activation (`::Unselected`) per net, per differential pair, or per group (visible items only when filtered). When multiple rows are selected, clicking a selected row's checkbox updates all selected rows together while keeping the selection.
 - Right-click the channel list for **Activate/Deactivate All** (or **Visible** when filtered), **Activate/Deactivate Group**, **Activate/Deactivate Selected**, **Move to PWR** / **Move to Signal**, **Pair as Differential** (when two unpaired Signal channels are selected), **Ungroup Differential**, and **Revert Channel Changes**.
 - Moving a `PWR` channel to `Signal` strips PowerDC `Voltage`/`GroundNet` attributes and updates the `-> PowerNets` group leader automatically; moving a paired Signal channel to `PWR` ungroups its differential pair.
 

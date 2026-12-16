@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 from openpyxl import load_workbook
-from PySide6.QtCore import QItemSelectionModel, Qt, QThread, Signal
+from PySide6.QtCore import QItemSelectionModel, QPersistentModelIndex, Qt, QThread, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -161,6 +161,23 @@ class DropRefDesTable(QTableWidget):
             event.acceptProposedAction()
             return
         super().dropEvent(event)
+
+
+class ChannelTreeWidget(QTreeWidget):
+    """QTreeWidget that keeps multi-selection intact when clicking a selected row's checkbox."""
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            index = self.indexAt(event.position().toPoint())
+            if index.isValid() and self.selectionModel().isSelected(index) and len(self.selectedIndexes()) > 1:
+                before = index.data(Qt.ItemDataRole.CheckStateRole)
+                saved = self.selectionModel().selection()
+                pidx = QPersistentModelIndex(index)
+                super().mouseReleaseEvent(event)
+                if pidx.isValid() and pidx.data(Qt.ItemDataRole.CheckStateRole) != before:
+                    self.selectionModel().select(saved, QItemSelectionModel.SelectionFlag.Select)
+                return
+        super().mouseReleaseEvent(event)
 
 
 class NumericAwareItem(QTableWidgetItem):
@@ -423,7 +440,7 @@ class MainWindow(QMainWindow):
         self.channel_summary = QLabel("Load an SPD file to inspect channels.")
         self.channel_summary.setProperty("muted", True)
         self.channel_summary.setWordWrap(True)
-        self.channel_tree = QTreeWidget()
+        self.channel_tree = ChannelTreeWidget()
         self.channel_tree.setObjectName("channel_tree")
         self.channel_tree.setColumnCount(1)
         self.channel_tree.setHeaderHidden(True)
@@ -1514,6 +1531,9 @@ class MainWindow(QMainWindow):
             return
         kind, key = data
         active = item.checkState(0) == Qt.CheckState.Checked
+        if item.isSelected() and len(self.channel_tree.selectedItems()) > 1:
+            self.set_channels_active(self._selected_channel_names(), active)
+            return
         if kind == "net":
             self.set_channels_active([str(key)], active)
         elif kind == "diff":

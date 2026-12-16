@@ -5,7 +5,8 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QSplitter
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QSplitter, QStyle, QStyleOptionViewItem
 
 from spd_model_injector.core.spd import DiffChannelRecord, scan_spd_inventory
 from spd_model_injector.ui.main_window import MainWindow
@@ -241,4 +242,65 @@ def test_channel_edits_end_to_end_export_and_reload(tmp_path: Path) -> None:
     assert not window._has_channel_changes()
     assert "Diff_Channel_SIG_A_$_SIG_B" in window._channel_diff_items
     assert window._effective_channel_group("VDD_2") == ""
+    window.close()
+
+
+def test_channel_multiselect_checkbox_click_toggles_all_selected_rows(tmp_path: Path) -> None:
+    app, window, _source = _load_window(tmp_path)
+    window.resize(1200, 800)
+    window.show()
+    app.processEvents()
+    tree = window.channel_tree
+
+    def checkbox_center(item):
+        idx = tree.indexFromItem(item, 0)
+        opt = QStyleOptionViewItem()
+        tree.initViewItemOption(opt)
+        opt.rect = tree.visualRect(idx)
+        opt.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        return tree.style().subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, tree).center()
+
+    vdd1 = window._channel_net_items["VDD_1"]
+    vdd2 = window._channel_net_items["VDD_2"]
+    sig_a = window._channel_net_items["SIG_A"]
+    sig_b = window._channel_net_items["SIG_B"]
+    diff_clk = window._channel_diff_items["Diff_Channel_CLK_P_$_CLK_N"]
+
+    # Multi-select across PWR, Signal, and a Differential Pair, then click SIG_A's checkbox.
+    for item in (vdd1, sig_a, sig_b, diff_clk):
+        item.setSelected(True)
+    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, checkbox_center(sig_a))
+    for name in ("VDD_1", "SIG_A", "SIG_B", "CLK_P", "CLK_N"):
+        assert window._effective_channel_active(name) is True
+    assert set(tree.selectedItems()) == {vdd1, sig_a, sig_b, diff_clk}
+
+    # Clicking again immediately deactivates all selected rows together.
+    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, checkbox_center(sig_a))
+    for name in ("VDD_1", "SIG_A", "SIG_B", "CLK_P", "CLK_N"):
+        assert window._effective_channel_active(name) is False
+    assert set(tree.selectedItems()) == {vdd1, sig_a, sig_b, diff_clk}
+
+    # Clicking an unselected row's checkbox only toggles that row (leaves selected rows untouched).
+    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, checkbox_center(vdd2))
+    assert window._effective_channel_active("VDD_2") is False
+    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, checkbox_center(vdd2))
+    assert window._effective_channel_active("VDD_2") is True
+    assert window._effective_channel_active("SIG_A") is False
+    assert window._effective_channel_active("VDD_1") is False
+
+    # Filtering hides non-matching selected rows; toggling visible selected row leaves hidden ones untouched.
+    window.channel_filter.setText("SIG_A")
+    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, checkbox_center(sig_a))
+    assert window._effective_channel_active("SIG_A") is True
+    assert window._effective_channel_active("SIG_B") is False
+    assert window._effective_channel_active("VDD_1") is False
+
+    # Clicking row text (not checkbox) collapses selection normally.
+    window.channel_filter.clear()
+    tree.clearSelection()
+    sig_a.setSelected(True)
+    sig_b.setSelected(True)
+    QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, tree.visualItemRect(sig_b).center())
+    assert tree.selectedItems() == [sig_b]
+    assert window._effective_channel_active("SIG_B") is False
     window.close()
