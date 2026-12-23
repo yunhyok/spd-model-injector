@@ -1,0 +1,200 @@
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from spd_model_injector.core.resistance import Measurement, Terminal
+from spd_model_injector.core.spd import (
+    DcSetting,
+    PortRequest,
+    VrmSinkSetting,
+    scan_spd_inventory,
+    write_spd_with_replacements,
+)
+
+PARTS = """\
+.Connect U1 FPGA
+A1 $Package.Node11!!A1::+3_3V
+A2 $Package.Node12!!A2::+3_3V
+B1 $Package.Node13!!B1::GND
+.EndC
+.Connect U2 LOAD
+1 $Package.Node21!!1::+3_3V
+2 $Package.Node22!!2::GND
+.EndC
+"""
+NETS = """\
+.NetList
++3_3V -> PowerNets Voltage = 3.3 GroundNet = GND
+GND -> GroundNets
+SIG -> SignalNets
+.EndNetList
+"""
+PINS = """\
+.Pin Name = "Positive Pin"
+.Map CircuitName = U1 CircuitPinName = A1
+.Node Name = Node11!!A1::+3_3V
+.EndMap
+.EndPin
+.Pin Name = "Negative Pin"
+.Map CircuitName = U2 CircuitPinName = 1
+.Node Name = Node21!!1::+3_3V
+.EndMap
+.EndPin
+"""
+FIRST = '.Resistance Mode = 0 Model = 4 ShortVRM = 0 Name = "R1" Extra = "Model = 1"\n' + PINS + ".EndResistance\n"
+SECOND = '.Resistance Model = 2 OtherCKT = 0 MaxResistance = 0 Name = "R2" Checked = 0\n' + PINS + ".EndResistance\n"
+POWERDC = ('.PowerDC MeshX = 200 SimulationType = 3\n.VRM OutputCurrent = 1 Name = "VR"\n.EndVRM\n'
+           + FIRST + SECOND + '* ConstraintDisc description lines\n.EndPowerDC\n')
+BOARD = PARTS + POWERDC + NETS
+NEW = Measurement("R3", Terminal("U1", "+3_3V"), Terminal("U1", "GND"),
+                  mode="Loop", model=3, short_vrm=True, max_resistance="2.5e-3")
+
+
+def _write(path: Path, text: str) -> Path:
+    path.write_bytes(text.replace("\n", "\r\n").encode())
+    return path
+
+
+def test_edit_and_delete_by_index_then_add_and_reload(tmp_path):
+    source = _write(tmp_path / "source.spd", BOARD.replace(FIRST, FIRST * 2))
+    before = source.read_bytes()
+    inv = scan_spd_inventory(source)
+    a, duplicate, b = inv.resistance.records
+    assert inv.resistance.active and a.value == duplicate.value
+    assert a.value == Measurement("R1", Terminal("U1", "+3_3V", ("A1",)), Terminal("U2", "+3_3V", ("1",)), model=4)
+    assert b.value == replace(a.value, name="R2", mode="Loop", model=2, enabled=False,
+                              other_ckt=False, short_vrm=True, max_resistance="0")
+    changed = replace(duplicate.value, name="Edited row", model=1, mode="Loop", enabled=False, other_ckt=False,
+                      max_resistance="0.05", short_vrm=True)
+    out = tmp_path / "new.spd"
+    write_spd_with_replacements(source, out, [], {}, inventory=inv, resistance_changes={1: changed, 2: None, 3: NEW})
+    assert source.read_bytes() == before
+    raw = out.read_bytes()
+    assert b"\r" not in raw
+    text = raw.decode()
+    assert FIRST in text and SECOND not in text and text.count(PINS) == 2
+    assert text.count('Extra = "Model = 1"') == 2
+    assert text.startswith(BOARD.split(FIRST)[0]) and text.endswith(BOARD.split(SECOND)[1])
+    assert ".Map CircuitName = U1 CircuitPinName = A2\n.Node Name = Node12!!A2::+3_3V\n" in text
+    assert [r.value for r in scan_spd_inventory(out).resistance.records] == [
+        a.value, changed, replace(NEW, positive=Terminal("U1", "+3_3V", ("A1", "A2")),
+                                  negative=Terminal("U1", "GND", ("B1",))),
+    ]
+
+
+def test_measurement_only_export_preserves_duplicate_unrelated_ports(tmp_path):
+    ports = ".Port\nPort1_X::VDD Auto\nPort1_X::VDD Auto\n.EndPort\n"
+    source = _write(tmp_path / "in.spd", ports + BOARD)
+    out = tmp_path / "out.spd"
+    write_spd_with_replacements(source, out, [], {}, resistance_changes={0: None})
+    assert out.read_text() == ports + BOARD.replace(FIRST, "")
+
+
+def test_rewire_select_pins_and_clear_limit_without_affecting_neighbors(tmp_path):
+    source = _write(tmp_path / "source.spd", BOARD)
+    out = tmp_path / "out.spd"
+    inv = scan_spd_inventory(source)
+    changed = replace(inv.resistance.records[1].value, positive=Terminal("U1", "+3_3V", ("A2",)),
+                      negative=Terminal("U1", "+3_3V", ("A1",)), max_resistance="", enabled=True)
+    write_spd_with_replacements(source, out, [], {}, resistance_changes={1: changed})
+    assert scan_spd_inventory(out).resistance.records[1].value == changed
+    assert "MaxResistance" not in out.read_text() and FIRST in out.read_text()
+
+
+def test_manual_nodes_are_preserved_when_editing_properties(tmp_path):
+    custom = '.Pin Name = "Positive Pin"\n.Node Name = Node1::VCC\n.EndPin\n'
+    source = _write(tmp_path / "in.spd", BOARD.replace(PINS, custom))
+    out = tmp_path / "out.spd"
+    record = scan_spd_inventory(source).resistance.records[0]
+    assert record.value.positive is None
+    write_spd_with_replacements(source, out, [], {}, resistance_changes={0: replace(record.value, enabled=False)})
+    assert out.read_text().count(custom) == 2
+    with pytest.raises(ValueError, match="Custom pin mappings"):
+        write_spd_with_replacements(source, out, [], {}, resistance_changes={0: NEW})
+
+
+def test_create_powerdc_and_port_at_same_boundary_and_apply_channel_and_dc(tmp_path):
+    source = _write(tmp_path / "old.spd", PARTS + NETS)
+    out = tmp_path / "new.spd"
+    write_spd_with_replacements(source, out, [], {}, resistance_changes={0: NEW},
+                                port_requests=[PortRequest("U1", "+3_3V", "GND")],
+                                dc_settings=[DcSetting("+3_3V", 3.2, "GND")],
+                                channel_activation_changes={"SIG": False})
+    reread = scan_spd_inventory(out)
+    assert len(reread.port_records) == 1
+    assert reread.resistance.active and reread.resistance.records[0].value.name == NEW.name
+    assert reread.power_net_records[0].voltage == "3.2"
+    assert "SIG" not in reread.net_names
+
+
+@pytest.mark.parametrize("enable", [False, True])
+def test_preserve_other_powerdc_setup_unless_switching_mode_explicitly(tmp_path, enable):
+    source = _write(tmp_path / "in.spd", BOARD.replace(FIRST + SECOND, "").replace("SimulationType = 3", "SimulationType = 1"))
+    out = tmp_path / "out.spd"
+    write_spd_with_replacements(source, out, [], {}, resistance_changes={0: NEW}, enable_resistance_mode=enable,
+                                vrm_sink_settings=[VrmSinkSetting("VRM", "VR", (("OutputCurrent", "3"),))])
+    assert scan_spd_inventory(out).resistance.active == enable
+    assert '.VRM OutputCurrent = 3 Name = "VR"' in out.read_text()
+    assert f".PowerDC MeshX = 200 SimulationType = {3 if enable else 1}" in out.read_text()
+
+
+def test_partialckt_resistance_text_ignored_and_other_sections_untouched(tmp_path):
+    embedded = ".PartialCkt cap ExtNode = 1 2\n" + POWERDC + ".EndPartialCkt\n"
+    source = _write(tmp_path / "in.spd", embedded + BOARD)
+    out = tmp_path / "out.spd"
+    inv = scan_spd_inventory(source)
+    assert len(inv.resistance.records) == 2
+    write_spd_with_replacements(source, out, inv.blocks, {}, inventory=inv, resistance_changes={0: None, 1: None})
+    assert out.read_text() == embedded + BOARD.replace(FIRST + SECOND, "")
+
+
+@pytest.mark.parametrize("changes", [
+    {"name": ""}, {"name": 'broken"'}, {"name": "bad\n.EndPowerDC"}, {"name": "r1"},
+    {"mode": "X"}, {"model": True}, {"model": 5}, {"enabled": 2}, {"other_ckt": "1"},
+    {"max_resistance": "nan"}, {"max_resistance": "-0.1"}, {"max_resistance": "1e500"},
+    {"max_resistance": "1_0"}, {"positive": Terminal("NOPE", "GND")},
+    {"positive": Terminal("U2", "ABSENT")}, {"positive": Terminal("U1", "+3_3V", ("A2", "A2"))},
+    {"positive": Terminal("U1", "+3_3V", ("A3",))}, {"positive": NEW.negative},
+])
+def test_invalid_values_never_replace_output(tmp_path, changes):
+    source = _write(tmp_path / "in.spd", BOARD)
+    out = _write(tmp_path / "out.spd", "previous output")
+    with pytest.raises(ValueError):
+        write_spd_with_replacements(source, out, [], {}, resistance_changes={2: replace(NEW, **changes)})
+    assert out.read_bytes() == b"previous output"
+
+
+@pytest.mark.parametrize("bad", [
+    POWERDC + POWERDC, POWERDC.replace(".EndResistance", "", 1), POWERDC.replace(".EndPowerDC", ""),
+    POWERDC.replace(".EndResistance", ".Sink\n.EndSink\n.EndResistance", 1), POWERDC.replace("Mode = 0", "Mode = 0 Mode = 1"),
+    POWERDC.replace('Name = "R1"', 'Name = "R1'),
+    POWERDC.replace(".EndResistance", ".EndResistance .Sink", 1),
+    POWERDC.replace(PINS, "+ Checked = 0\n" + PINS), FIRST,
+])
+def test_unsafe_boundaries_disable_only_measurement_changes(tmp_path, bad):
+    source = _write(tmp_path / "bad.spd", PARTS + bad + NETS)
+    out = tmp_path / "out.spd"
+    inv = scan_spd_inventory(source)
+    assert inv.resistance.error
+    with pytest.raises(ValueError):
+        write_spd_with_replacements(source, out, [], {}, inventory=inv, resistance_changes={0: None})
+    assert not out.exists()
+    write_spd_with_replacements(source, out, [], {}, inventory=inv)
+    assert out.read_text() == source.read_text()
+
+
+def test_recheck_offsets_and_pin_identifiers(tmp_path):
+    source = _write(tmp_path / "in.spd", BOARD)
+    out = tmp_path / "out.spd"
+    inv = scan_spd_inventory(source)
+    stale = replace(inv, resistance=replace(inv.resistance, insertion=0))
+    with pytest.raises(ValueError, match="metadata changed"):
+        write_spd_with_replacements(source, out, [], {}, inventory=stale, resistance_changes={2: NEW})
+    _write(source, BOARD.replace("Node13!!B1", "Node11!!B1"))
+    with pytest.raises(ValueError, match="overlapping"):
+        write_spd_with_replacements(source, out, [], {}, resistance_changes={2: NEW})
+    _write(source, PARTS + BOARD)
+    with pytest.raises(ValueError, match="duplicate RefDes"):
+        write_spd_with_replacements(source, out, [], {}, resistance_changes={2: NEW})
+    assert not out.exists()

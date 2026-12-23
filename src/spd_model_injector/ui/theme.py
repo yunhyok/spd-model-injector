@@ -1,5 +1,17 @@
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QTableWidgetItem, QWidget
+
+from spd_model_injector.core.spd import is_number
+
+
+class NumericAwareItem(QTableWidgetItem):
+    """Sort numbers by value and keep their original display text."""
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        mine, theirs = self.text(), other.text()
+        if is_number(mine) and is_number(theirs):
+            return float(mine) < float(theirs)
+        return mine < theirs
 
 
 def section_title(text: str) -> QLabel:

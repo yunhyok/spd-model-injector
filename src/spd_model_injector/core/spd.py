@@ -9,6 +9,7 @@ import mmap
 from tempfile import NamedTemporaryFile
 from typing import Callable, Mapping, Sequence
 
+from spd_model_injector.core.resistance import Measurement, ResistanceSection, build_resistance_edits, scan_resistance
 from spd_model_injector.core.spice import prepare_model_for_partialckt
 
 _PARTIAL_RE = re.compile(r"^\.PartialCkt\s+(.+?)\s+ExtNode\s*=\s*(.*)$", re.IGNORECASE)
@@ -86,6 +87,7 @@ class RefDesRecord:
     package_node_count: int = 0
     annotated_node_count: int = 0
     source_signature: tuple[int, int, int, int] | None = None
+    ordered_net_names: tuple[str, ...] = ()
 
     @property
     def net_names(self) -> tuple[str, ...]:
@@ -208,6 +210,8 @@ class SpdInventory:
     diff_insertion_offset: int | None = None
     vrm_sink_records: tuple[VrmSinkRecord, ...] = ()
     source_signature: tuple[int, int, int, int] | None = None
+    resistance: ResistanceSection = ResistanceSection()
+    diff_error: str = ""
     refdes_by_component: dict[str, list[RefDesRecord]] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -236,22 +240,20 @@ def scan_spd_inventory(path: str | Path, progress_callback: ProgressCallback | N
         active_net_counts: dict[str, int] = {}
         active_package_nodes = 0
         active_annotated_nodes = 0
-        ordered_nets_by_record: list[tuple[str, ...]] = []
 
         def finish_active_connect(block_end_offset: int) -> None:
             nonlocal active_connect, active_net_counts, active_package_nodes, active_annotated_nodes
             assert active_connect is not None
-            ordered_nets = tuple(active_net_counts)
-            active_connect = _replace_record_metadata(
+            active_connect = replace(
                 active_connect,
                 connect_block_end_offset=block_end_offset,
+                ordered_net_names=tuple(active_net_counts),
                 unique_net_names=tuple(sorted(active_net_counts)),
                 net_node_counts=tuple(sorted(active_net_counts.items())),
                 package_node_count=active_package_nodes,
                 annotated_node_count=active_annotated_nodes,
             )
             refdes_records.append(active_connect)
-            ordered_nets_by_record.append(ordered_nets)
             active_connect = None
             active_net_counts = {}
             active_package_nodes = active_annotated_nodes = 0
@@ -383,15 +385,15 @@ def scan_spd_inventory(path: str | Path, progress_callback: ProgressCallback | N
     refdes_records = [
         replace(
             record,
-            net_name=_select_primary_net_name(
-                ordered_nets,
+            net_name=select_primary_net_name(
+                record.ordered_net_names,
                 active_power_nets=active_power_nets,
                 all_power_nets=all_power_nets,
                 all_ground_nets=all_ground_nets,
             ),
             source_signature=source_signature,
         )
-        for record, ordered_nets in zip(refdes_records, ordered_nets_by_record, strict=True)
+        for record in refdes_records
     ]
     return SpdInventory(blocks=blocks, refdes_records=refdes_records, source_signature=source_signature, **port_meta)
 
@@ -517,7 +519,7 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                 "netlist_section_start_offset": None, "netlist_section_end_offset": None,
                 "diff_channels": (), "diff_section_start_offset": None,
                 "diff_section_end_offset": None, "diff_insertion_offset": None,
-                "vrm_sink_records": ()}
+                "vrm_sink_records": (), "resistance": ResistanceSection(), "diff_error": ""}
     def marker_offsets(data: mmap.mmap, marker: bytes) -> list[int]:
         found: list[int] = []
         pos = 0
@@ -562,14 +564,22 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
         diff_starts = marker_offsets(data, b".DiffChannels")
         diff_ends = marker_offsets(data, b".EndDiffChannels")
         marker_candidates: set[int] = set()
+        net_candidates: set[int] = set()
         diff_candidates: set[int] = set()
-        for match in re.finditer(rb"(?im)^[ \t]*\.(?:End)?(?:Port|NetList|DiffChannels)(?:[ \t\r\n]|$)", data):
+        powerdc_markers = []
+        sections = rb"(?im)^[ \t]*\.((?:End)?(?:Port|NetList|DiffChannels|PowerDC|Resistance))(?=[ \t\r\n]|$)"
+        for match in re.finditer(sections, data):
             if any(block.block_start_offset <= match.start() < block.block_end_offset for block in blocks):
                 continue
-            if b"diffchannels" in match.group(0).lower():
+            kind = match[1].lower()
+            if kind.endswith((b"powerdc", b"resistance")):
+                powerdc_markers.append((kind.decode("ascii"), match.start()))
+            elif kind.endswith(b"diffchannels"):
                 diff_candidates.add(match.start())
             else:
                 marker_candidates.add(match.start())
+                if kind.endswith(b"netlist"):
+                    net_candidates.add(match.start())
         noncanonical_markers = marker_candidates != set(ports + end_ports + nets + end_nets)
         diff_noncanonical = diff_candidates != set(diff_starts + diff_ends)
         invalid = noncanonical_markers or len(ports) != 1 or len(end_ports) != 1 or end_ports[0] <= ports[0]
@@ -653,7 +663,7 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
         diff_end: int | None = None
         diff_insertion: int | None = None
         insertion = None if invalid else end_marker
-        if len(nets) == 1 and len(end_nets) == 1 and end_nets[0] > nets[0]:
+        if net_candidates == set(nets + end_nets) and len(nets) == len(end_nets) == 1 and end_nets[0] > nets[0]:
             if not ports and not end_ports and not noncanonical_markers:
                 # Use the reserved Port location when present, otherwise the NetList boundary.
                 comments = marker_offsets(data, b"* Port description lines")
@@ -721,6 +731,7 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                         line_start_offset=line_start, line_end_offset=line_end, line=line,
                     ))
 
+        diff_error = ""
         if not diff_noncanonical and len(diff_starts) == 1 and len(diff_ends) == 1 and diff_ends[0] > diff_starts[0]:
             diff_start = diff_starts[0]
             diff_end_nl = data.find(b"\n", diff_ends[0])
@@ -739,6 +750,13 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                     diff_channels.append(DiffChannelRecord(
                         name=pair_match.group(1), net_a=pair_match.group(2), net_b=pair_match.group(3),
                     ))
+                else:
+                    diff_error = "Unsupported entry in .DiffChannels. Check differential pairs in PowerSI."
+            if (len({pair.name for pair in diff_channels}) != len(diff_channels)
+                    or len({n for pair in diff_channels for n in (pair.net_a, pair.net_b)}) != 2 * len(diff_channels)):
+                diff_error = "Duplicate differential pair name or NET in .DiffChannels."
+            if diff_error:
+                diff_channels.clear()
         elif not diff_noncanonical and not diff_starts and not diff_ends:
             diff_comments = marker_offsets(data, b"* DiffChannel description lines")
             if len(diff_comments) == 1:
@@ -752,6 +770,10 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                     flag_nl = data.find(b"\n", after_net)
                     after_net = len(data) if flag_nl < 0 else flag_nl + 1
                 diff_insertion = after_net
+        else:
+            diff_error = "Ambiguous or incomplete .DiffChannels section."
+        anchor = nets[0] if netlist_start is not None and not noncanonical_markers else None
+        resistance = scan_resistance(data, powerdc_markers, anchor)
     return {"port_section_start_offset": start, "port_section_end_offset": end,
             "port_insertion_offset": insertion,
             "existing_port_keys": tuple(dict.fromkeys(keys)), "max_port_number": max_number,
@@ -761,10 +783,10 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
             "power_nets": tuple(power_nets), "power_net_records": tuple(power_net_records),
             "net_records": tuple(net_records),
             "netlist_section_start_offset": netlist_start, "netlist_section_end_offset": netlist_end,
-            "diff_channels": tuple(diff_channels),
+            "diff_channels": tuple(diff_channels), "diff_error": diff_error,
             "diff_section_start_offset": diff_start, "diff_section_end_offset": diff_end,
             "diff_insertion_offset": diff_insertion,
-            "vrm_sink_records": tuple(vrm_sink_records)}
+            "vrm_sink_records": tuple(vrm_sink_records), "resistance": resistance}
 
 
 def _net_token_name(token: str) -> str:
@@ -777,18 +799,18 @@ def _net_attribute(line: str, key: str) -> str:
     return match.group(1) if match else ""
 
 
-def _validate_port_metadata(path: Path, inventory: SpdInventory) -> None:
+def _validate_port_metadata(path: Path, inventory: SpdInventory, *, editing_ports: bool = True) -> None:
     fresh = _scan_port_and_netlist(path, inventory.blocks)
     names = [record.name for record in fresh["port_records"]]
-    if len(names) != len(set(names)):
+    if editing_ports and len(names) != len(set(names)):
         raise ValueError("Duplicate Port names make Port mutation ambiguous.")
     for name in ("port_section_start_offset", "port_section_end_offset", "port_insertion_offset",
                  "existing_port_keys", "port_records", "max_port_number", "ground_nets", "net_names", "power_nets",
                  "power_net_records", "net_records", "netlist_section_start_offset", "netlist_section_end_offset",
                  "diff_channels", "diff_section_start_offset", "diff_section_end_offset", "diff_insertion_offset",
-                 "vrm_sink_records"):
+                 "vrm_sink_records", "resistance", "diff_error"):
         if getattr(inventory, name) != fresh[name]:
-            raise ValueError("SPD metadata changed since scan; reload before exporting Port, DC, Channel or VRM/Sink changes.")
+            raise ValueError("SPD metadata changed since scan; reload before exporting.")
 
 
 _VOLTAGE_NAME_PATTERNS = (
@@ -898,6 +920,8 @@ def _rebuild_netlist_section(
         handle.seek(inv.netlist_section_start_offset)
         body = _normalize_newlines(handle.read(inv.netlist_section_end_offset - inv.netlist_section_start_offset).decode("utf-8", errors="replace"))
     records_by_name = {record.net_name: record for record in inv.net_records}
+    if len(records_by_name) != len(inv.net_records):
+        raise ValueError("Duplicate .NetList entries prevent safe channel grouping.")
     preamble: list[str] = []
     group_order: list[str] = [""]
     buckets: dict[str, list[tuple[str, object, bool]]] = {"": []}
@@ -996,7 +1020,7 @@ def _header_properties(line: str) -> list[tuple[str, str]]:
 
 def is_number(text: str) -> bool:
     """Plain decimal or scientific token as PowerDC writes it; rejects Python-only spellings such as ``1_0``."""
-    return _NUMBER_RE.fullmatch(text) is not None
+    return _NUMBER_RE.fullmatch(text) is not None and math.isfinite(float(text))
 
 
 def _apply_vrm_sink_setting(line: str, changes: Mapping[str, str]) -> str:
@@ -1141,6 +1165,8 @@ def write_spd_with_replacements(
     channel_group_changes: Mapping[str, str] | None = None,
     diff_channels: Sequence[DiffChannelRecord] | None = None,
     inventory: SpdInventory | None = None,
+    resistance_changes: Mapping[int, Measurement | None] | None = None,
+    enable_resistance_mode: bool = False,
 ) -> None:
     """Write a new SPD, replacing selected bodies and component identities."""
     source = Path(source_path)
@@ -1183,7 +1209,7 @@ def write_spd_with_replacements(
     if rename_targets & set(clones):
         raise ValueError("Component clone/rename collision.")
     part_entries = _find_part_entries(source_path, set(clones.values()) | set(renames))
-    clone_insertions: dict[int, list[str]] = {}
+    insertions: dict[int, list[str]] = {}
     for new_name, source_name in clones.items():
         source_block = by_name.get(source_name)
         if source_block is None:
@@ -1194,7 +1220,7 @@ def write_spd_with_replacements(
         if part is None:
             raise ValueError(f"Clone source lacks a .Part definition: {source_name}")
         _, part_end, part_lines = part
-        clone_insertions.setdefault(part_end, []).append(_rename_part_lines(part_lines, new_name))
+        insertions.setdefault(part_end, []).append(_rename_part_lines(part_lines, new_name))
         body = replacements.get(new_name)
         if body is None and new_name not in synthetic:
             body = replacements.get(source_block.component_name)
@@ -1202,7 +1228,7 @@ def write_spd_with_replacements(
             body = read_block_body(source_path, source_block)
         header = _rename_partial_header(source_block.header_lines, new_name)
         clone_text = "\n".join(header) + "\n" + _prepare_replacement_body(body, source_block.ext_nodes) + ".EndPartialCkt\n"
-        clone_insertions.setdefault(source_block.block_end_offset, []).append(clone_text)
+        insertions.setdefault(source_block.block_end_offset, []).append(clone_text)
 
     # Rename the header range for each identity-bearing PartialCkt block.
     for block in originals:
@@ -1232,6 +1258,7 @@ def write_spd_with_replacements(
     diff_list = None if diff_channels is None else tuple(diff_channels)
     inv = inventory
     if inv is None and (port_requests or deletion_names or enabled_changes or dc_list or vrm_list
+                        or resistance_changes or enable_resistance_mode
                         or act_changes or grp_changes or diff_list is not None
                         or refdes_component_changes or renames):
         inv = scan_spd_inventory(source)
@@ -1259,7 +1286,9 @@ def write_spd_with_replacements(
             )
 
     if inv is not None:
-        _validate_port_metadata(source, inv)
+        _validate_port_metadata(source, inv, editing_ports=bool(
+            port_requests or deletion_names or enabled_changes or changed_components
+        ))
         records = {record.name: record for record in inv.port_records}
         unknown = (deletion_names | set(enabled_changes)) - set(records)
         if unknown:
@@ -1307,6 +1336,8 @@ def write_spd_with_replacements(
             raise ValueError(f"Only Signal and PowerNets channels can change group: {net_name}")
     act_changes = {name: selected for name, selected in act_changes.items() if nets_by_name[name][0].selected != selected}
     grp_changes = {name: grp for name, grp in grp_changes.items() if nets_by_name[name][0].group != grp}
+    if inv is not None and inv.diff_error and (grp_changes or diff_list is not None):
+        raise ValueError(inv.diff_error)
     if inv is not None and grp_changes and diff_list is None:
         promoted = {name for name, grp in grp_changes.items() if grp != ""}
         for pair in inv.diff_channels:
@@ -1361,7 +1392,7 @@ def write_spd_with_replacements(
         port_text = "".join(port_lines)
         if inv.port_section_start_offset is None:
             port_text = ".Port\n" + port_text + ".EndPort\n\n"
-        replacement_by_offset[inv.port_insertion_offset] = (port_text, inv.port_insertion_offset)
+        insertions.setdefault(inv.port_insertion_offset, []).append(port_text)
 
     if dc_list:
         assert inv is not None
@@ -1427,7 +1458,13 @@ def write_spd_with_replacements(
         if diff_list != inv.diff_channels:
             diff_body = "".join(f'{pair.name} "{pair.net_a}" "{pair.net_b}"\n' for pair in diff_list)
             if inv.diff_section_start_offset is not None and inv.diff_section_end_offset is not None:
-                diff_text = f".DiffChannels\n{diff_body}.EndDiffChannels\n" if diff_list else ""
+                with source.open("rb") as handle:
+                    handle.seek(inv.diff_section_start_offset)
+                    raw = handle.read(inv.diff_section_end_offset - inv.diff_section_start_offset).decode("utf-8")
+                lines = _normalize_newlines(raw).splitlines(keepends=True)
+                # Comments are not part of a pair and survive even after ungrouping the last pair.
+                notes = "".join(line for line in lines[1:-1] if not line.strip() or line.lstrip().startswith("*"))
+                diff_text = lines[0] + notes + diff_body + lines[-1] if diff_list else notes
                 replacement_by_offset[inv.diff_section_start_offset] = (diff_text, inv.diff_section_end_offset)
             elif diff_list:
                 if inv.diff_insertion_offset is None:
@@ -1436,11 +1473,10 @@ def write_spd_with_replacements(
                     peek_start = max(0, inv.diff_insertion_offset - 64)
                     handle.seek(peek_start)
                     before = handle.read(inv.diff_insertion_offset - peek_start)
-                leading_nl = "" if (not before or before.endswith((b"\n", b"\r"))) else "\n"
                 last_line = _normalize_newlines(before.decode("utf-8", errors="replace")).rstrip("\n").rsplit("\n", 1)[-1].strip()
                 header = "" if last_line == "* DiffChannel description lines" else "\n* DiffChannel description lines\n"
-                diff_text = f"{leading_nl}{header}.DiffChannels\n{diff_body}.EndDiffChannels\n"
-                replacement_by_offset[inv.diff_insertion_offset] = (diff_text, inv.diff_insertion_offset)
+                diff_text = f"{header}.DiffChannels\n{diff_body}.EndDiffChannels\n"
+                insertions.setdefault(inv.diff_insertion_offset, []).append(diff_text)
 
     if vrm_list:
         assert inv is not None
@@ -1475,8 +1511,18 @@ def write_spd_with_replacements(
                 record.line_end_offset,
             )
 
+    if resistance_changes or enable_resistance_mode:
+        assert inv is not None
+        for start, end, text in build_resistance_edits(source, inv, resistance_changes or {}, enable_resistance_mode):
+            if start == end:
+                insertions.setdefault(start, []).append(text)
+            elif start in replacement_by_offset:
+                raise ValueError("Overlapping PowerDC edits. Check the SPD section boundaries.")
+            else:
+                replacement_by_offset[start] = (text, end)
+
     # An insertion can share its offset with a replacement of the following record.
-    for offset, additions in clone_insertions.items():
+    for offset, additions in insertions.items():
         if offset == source_signature[2]:
             with source.open("rb") as handle:
                 handle.seek(-1, os.SEEK_END)
@@ -1669,7 +1715,7 @@ def _is_ground_net_name(net_name: str) -> bool:
     return any(_GROUND_TOKEN_RE.fullmatch(token) for token in tokens)
 
 
-def _select_primary_net_name(
+def select_primary_net_name(
     ordered_nets: Sequence[str],
     *,
     active_power_nets: frozenset[str],
@@ -1694,25 +1740,6 @@ def _select_primary_net_name(
         if net not in all_ground_nets:
             return net
     return ordered_nets[0]
-
-
-def _replace_record_metadata(record: RefDesRecord, **changes: object) -> RefDesRecord:
-    values = {
-        "component_name": record.component_name,
-        "refdes_name": record.refdes_name,
-        "activation_status": record.activation_status,
-        "connect_line_start_offset": record.connect_line_start_offset,
-        "connect_line_end_offset": record.connect_line_end_offset,
-        "connect_line": record.connect_line,
-        "net_name": record.net_name,
-        "connect_block_end_offset": record.connect_block_end_offset,
-        "unique_net_names": record.unique_net_names,
-        "net_node_counts": record.net_node_counts,
-        "package_node_count": record.package_node_count,
-        "annotated_node_count": record.annotated_node_count,
-    }
-    values.update(changes)
-    return RefDesRecord(**values)
 
 
 def _replace_connect_component(line: str, component_name: str) -> str:

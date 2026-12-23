@@ -293,7 +293,7 @@ def _port_edits(source, target, src_inv, dst_inv, src_refs, dst_refs):
                 if len(tokens) == len(terminals[side]):
                     new_tokens = iter(tokens)
                     for index, _ in rows:
-                        lines[index] = _PORT_NODE.sub(lambda _: next(new_tokens), lines[index])
+                        lines[index] = _PORT_NODE.sub(lambda _, values=new_tokens: next(values), lines[index])
                 else:
                     index, _ = rows[0]
                     lines[index] = "".join(_format_port_terminal(f"{side.title()}Terminal", tokens))

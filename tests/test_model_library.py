@@ -306,6 +306,17 @@ def test_save_index_as_protects_model_and_spd_files(tmp_path: Path) -> None:
     assert not list(tmp_path.glob(".model-index-*"))
 
 
+def test_index_skips_marked_link_files_and_directories_without_os_link_privileges(tmp_path, monkeypatch):
+    root = tmp_path / "models"
+    model(root, "good.mod")
+    model(root, "linked/outside.mod")
+    linked_file = model(root, "model-link.mod")
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda p: p in (linked_file, root / "linked") or original(p))
+    index = library.build_index(root, tmp_path / "index.db")
+    assert [entry.relative_path for entry in index.entries] == ["good.mod"]
+
+
 def test_directory_links_are_not_traversed(tmp_path: Path) -> None:
     root = tmp_path / "models"
     model(root, "good.mod")

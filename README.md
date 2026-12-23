@@ -1,6 +1,6 @@
 # SPD Model Injector
 
-SPD Model Injector is a Windows desktop tool for injecting SPICE model text into Cadence PowerSI `.spd` files.
+SPD Model Injector is a Windows desktop tool for editing embedded SPICE models, ports and PowerDC settings in Cadence `.spd` files.
 
 The app scans `.PartialCkt` / `.EndPartialCkt` blocks, lets you select a component, and replaces that component's existing PartialCkt body with a prepared SPICE model body. It is designed for large SPD files, so scanning and output writing use streaming file I/O instead of loading the entire board file into memory.
 
@@ -27,7 +27,31 @@ The app scans `.PartialCkt` / `.EndPartialCkt` blocks, lets you select a compone
 - Inspect existing and pending Ports, change activation with checkboxes, and queue Port deletion or restoration before export.
 - Queue PowerDC DC settings (`Voltage` and pairing `GroundNet`) per Power NET channel, with search, multi-selection, and voltage auto-fill from the NET name.
 - Change the properties of VRMs and Sinks already defined in the SPD (`NominalVoltage`, `SenseVoltage`, `OutputCurrent`, `Current`, `Model`, ...) for many rows at once, with search and multi-selection.
+- Add, edit and delete PowerDC resistance measurements, including component pins and DC-R limits.
 - Write output as UTF-8 with LF line endings.
+
+## Resistance Measurements (0.14.0)
+
+The **Resistance Measurements** tab edits the settings saved by PowerDC under **Resistance Measurement Generation → Resistance Analysis Setup → Set up Resistance Measurements**.
+
+1. Load an SPD and open **Resistance Measurements**. Use `Ctrl+F` to find a name, RefDes, NET, type or model. Click a column heading to sort.
+2. Choose **Add…** or double-click a row. Select **Partial** or **Loop** and choose the positive and negative RefDes and NET. For example, a partial measurement can connect U1 and U2 on VDD. A loop can use VDD and GND on U2 with **Short VRM** enabled.
+3. Leave **Pins** empty for all pins on the chosen NET. Use **Select…** to search the pins on that component or type their names separated by commas or spaces. For a new measurement, a blank name generates one from the terminals.
+4. Set **Model**, **Enabled**, **Short VRM**, **Other Component** and **DC-R Spec (Ω)** as needed. A blank single-row limit removes it. Zero is an explicit limit. For example, enter `0.002` for 2 mΩ.
+5. Use **Export New SPD** to save the pending changes together with other tab edits. Open the output in PowerDC to review the measurements before running the analysis.
+
+| Model | Results for M positive pins and N negative pins |
+| --- | --- |
+| Lumped to Lumped | One value between the two sets of pins |
+| Lumped to Multiple | N values, one per negative pin |
+| Multiple to Lumped | M values, one per positive pin |
+| Multiple to Multiple | M × N values, one per pin pair |
+
+Use `Ctrl` or `Shift` to select several rows. **Edit Selected…** keeps each name and pin mapping. **Keep each** and a blank batch limit preserve existing values. Select **Remove DC-R limits** to clear them. **Delete Selected** stages removal. **Revert Selected** undoes changes to the selected rows. **Clear Pending** resets this tab. Repeated names in the source are tracked by row. Added and renamed rows must have unique names.
+
+Existing PowerDC modes are preserved unless **Enable Resistance Measurement mode on export** is checked. For a board without a PowerDC section, the first addition creates one in resistance mode when there is a safe NetList boundary. The tab warns about inactive NETs on selected or pending enabled measurements. Check their activation in **Model & RefDes → CHANNEL LIST**.
+
+New terminals use the board's `.Connect` pin mappings. For custom mappings such as manual nodes, the editor preserves the original pin data and allows property edits or deletion. Change those connections in PowerDC. If a section is incomplete or ambiguous, resistance editing stops to protect adjacent data.
 
 ## Channel Activation, Grouping, and Differential Pairs (0.13.0)
 
@@ -111,15 +135,15 @@ Supported candidates are `.mod`, `.lib`, `.cir`, `.sp`, `.spi`, `.spice`, `.ckt`
 
 ## Generate Port
 
-The menu bar is organized as `File`, `Edit`, `Model`, `Port`, `DC`, `VRM/Sink`, `View`, and `Help`. The top tabs provide separate `Model & RefDes`, `Port Generation`, `DC Setting`, and `VRM/Sink Setting` workspaces. The Port workspace is split left/right: select one or more Power channels on the left, expand the Component→RefDes tree, select the required RefDes rows, and choose `Generate Port`. `DGND` is used automatically when present; only files without `DGND` prompt for an exact reference NET. The right side lists existing and pending Ports with pin counts, activation checkboxes, and deletion/restore controls. `Export New SPD` applies the queued changes without modifying the source file.
+The top tabs are `Model & RefDes`, `Port Generation`, `DC Setting`, `VRM/Sink Setting` and `Resistance Measurements`. In `Port Generation`, select one or more Power channels on the left, expand the Component → RefDes tree, select the required RefDes rows and choose `Generate Port`. When `DGND` is available it is used automatically. Otherwise, choose a reference NET. The right side lists existing and pending Ports with pin counts, activation checkboxes and deletion or restore controls. `Export New SPD` applies the queued changes to a new file.
 
-In 0.6.0, `Ctrl+F` focuses the component search in `Model & RefDes`, or the Power NET search in `Port Generation` (and, since 0.7.0, the channel search in `DC Setting`; since 0.8.0, the VRM/Sink search in `VRM/Sink Setting`). Power NET search is case-insensitive and filters the displayed list without changing checked targets. The summary shows how many NETs are visible and how many are checked, including hidden items. Clear the search to see all NETs again; loading a new SPD resets the search. The separate RefDes instance search remains available below it.
+`Ctrl+F` focuses search in the current tab. In `Model & RefDes` it searches components by default, or channels when the Channel List has focus. Power NET search keeps checked targets when filtering. The summary includes hidden checked items. Clear the search to see all NETs again. Loading a new SPD resets the search.
 
 Files without Ports are supported: export creates a `.Port`/`.EndPort` section at the reserved Port location, or before the valid `.NetList` section if no reserved location exists. Malformed or multiple Port sections remain blocked. Select the SITE0/SITE1 child rows under DUT after checking their Power NETs.
 
 ## DC Setting (0.7.0)
 
-The `DC Setting` tab prepares a PowerSI board for PowerDC. It lists every `PowerNets` member of `.NetList` (active and inactive) with its current `Voltage` and `GroundNet`. Search filters the list, and rows support multi-selection (`Ctrl`/`Shift`-click, or `Ctrl+A` on the filtered list). Enter a `Pairing P/G NET` (defaults to `DGND` when present) and `Volt (V)`, then `Apply to Selected` to queue the setting for every selected visible row; `Auto-fill Selected` reads the voltage from each NET name instead (`VDD085` → 0.85 V, `VDD075` → 0.75 V, `VDD18` → 1.8 V, `VDD12` → 1.2 V, `1V8`/`0P75`/`1.2V` styles; 1 V when nothing looks like a voltage). Pending rows are highlighted and can be reverted or cleared before export.
+The `DC Setting` tab lists active and inactive `PowerNets` entries with their current `Voltage` and `GroundNet`. Filter the list and select rows with `Ctrl`/`Shift` or `Ctrl+A`. Enter a `Pairing P/G NET` (defaults to `DGND` when present) and `Volt (V)`, then choose `Apply to Selected`. `Auto-fill Selected` infers voltage from NET names such as `VDD085` (0.85 V), `1V8` (1.8 V), `+3_3V` (3.3 V) or `-12V` (−12 V). The fallback is 1 V. Review pending values before export. Revert the DC setting first if you need to deactivate the NET.
 
 On export each queued NET line gains `Voltage = <V> GroundNet = <NET>`, replacing any previous values, exactly as PowerDC writes them:
 
@@ -144,12 +168,12 @@ The tab only changes properties that already exist on the header; it does not cr
 
 ## Export and workspace safety (0.5.0)
 
-- Repeated exports retain all staged model, RefDes, Port, and DC changes against the original source. Load a new SPD to start a new workspace.
+- Repeated exports retain staged model, RefDes, channel, Port, DC, VRM/Sink and resistance changes against the original source. Load a new SPD to start a new workspace.
 - A failed load preserves the current workspace. Editing and closing are blocked while a scan or export is running.
 - Export checks that the source file still matches its scanned file identity, size, and modification time. Reload the file if it was changed outside the app.
 - Output is written to a temporary file in the destination folder and replaces the destination only after a successful write. Failed writes preserve an existing output file.
 - Missing or nested `.PartialCkt` end markers are rejected. Full `.SUBCKT` text pasted into the editor is converted before export.
-- SPICE conversion changes supported node fields only, preserving element names and values. Missing/mismatched `.ENDS`, node collisions, parameterized `.SUBCKT` headers, and unsupported or ambiguous element syntax are rejected instead of guessing. Complex vendor dialects may need a prepared PartialCkt body.
+- SPICE conversion changes supported node fields only, preserving element names and values. Supported directives such as `.PARAM` and `.MODEL` after `.ENDS` are retained. Empty subcircuits, missing or mismatched `.ENDS`, node collisions, parameterized headers and ambiguous elements are rejected. Complex vendor dialects may need a prepared PartialCkt body.
 
 ## Port Mapping Rule
 

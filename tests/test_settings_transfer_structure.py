@@ -112,6 +112,14 @@ def test_rejects_material_only_available_from_a_different_external_file(tmp_path
         build_structure_edits(source, target, copy_stackup=True, copy_activation=False)
 
 
+def test_same_name_different_material_kind_stays_on_target(tmp_path):
+    extra = ".MetalModel CORE\n1e3 4e7\n.EndMetalModel\n"
+    source = _board(tmp_path / "source.spd", materials=_MATERIALS + extra)
+    target = _board(tmp_path / "target.spd", materials=_MATERIALS + extra.replace("4e7", "5e7"))
+    edits, _ = build_structure_edits(source, target, copy_stackup=True, copy_activation=False)
+    assert not edits
+
+
 def test_replaces_the_referenced_material_family_with_temperature_variants(tmp_path):
     source = _board(tmp_path / "source.spd", materials=(
         _MATERIALS + ".DielectricModel CORE Temperature = 50\n1e3 4.1 0.01\n.EndDielectricModel\n"

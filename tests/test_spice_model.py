@@ -5,6 +5,17 @@ import pytest
 from spd_model_injector.core.spice import ModelValidationError, prepare_model_for_partialckt
 
 
+def test_post_subckt_parameters_survive_import() -> None:
+    raw = ".SUBCKT DEV P N\nR1 P N {res}\n.ENDS DEV\n.PARAM res=100\n+ temp=25\n.END\n"
+    assert prepare_model_for_partialckt(raw, ["A", "B"]) == "R1 A B {res}\n.PARAM res=100\n+ temp=25\n"
+
+
+@pytest.mark.parametrize("body, tail", [("* vendor\n", ""), ("", ""), ("R1 P N 1\n", "R2 P N 2\n")])
+def test_rejects_empty_models_and_unmapped_elements_after_ends(body, tail):
+    with pytest.raises(ModelValidationError, match="empty|after .ENDS"):
+        prepare_model_for_partialckt(f".SUBCKT DEV P N\n{body}.ENDS DEV\n{tail}", ["A", "B"])
+
+
 def test_prepare_model_preserves_comments_and_maps_subckt_ports_to_extnodes() -> None:
     raw_model = (
         "* vendor line\n"

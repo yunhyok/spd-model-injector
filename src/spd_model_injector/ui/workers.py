@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal, Slot
 
+from spd_model_injector.core.resistance import Measurement
 from spd_model_injector.core.spd import (
     DcSetting,
     DiffChannelRecord,
@@ -18,7 +19,7 @@ from spd_model_injector.core.spd import (
 
 
 class ScanWorker(QObject):
-    progress = Signal(str, int, int)
+    progress = Signal(str, object, object)
     finished = Signal(object)
     failed = Signal(str)
 
@@ -58,6 +59,8 @@ class ExportWorker(QObject):
         channel_group_changes: dict[str, str] | None = None,
         diff_channels: list[DiffChannelRecord] | None = None,
         inventory: SpdInventory | None = None,
+        resistance_changes: dict[int, Measurement | None] | None = None,
+        enable_resistance_mode: bool = False,
     ) -> None:
         super().__init__()
         self.source_path = Path(source_path)
@@ -78,6 +81,8 @@ class ExportWorker(QObject):
         self.channel_group_changes = dict(channel_group_changes or {})
         self.diff_channels = None if diff_channels is None else list(diff_channels)
         self.inventory = inventory
+        self.resistance_changes = dict(resistance_changes or {})
+        self.enable_resistance_mode = enable_resistance_mode
 
     @Slot()
     def run(self) -> None:
@@ -101,6 +106,8 @@ class ExportWorker(QObject):
                 channel_group_changes=self.channel_group_changes,
                 diff_channels=self.diff_channels,
                 inventory=self.inventory,
+                resistance_changes=self.resistance_changes,
+                enable_resistance_mode=self.enable_resistance_mode,
             )
             self.finished.emit(str(self.output_path))
         except Exception as exc:  # pragma: no cover - surfaced to UI

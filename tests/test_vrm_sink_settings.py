@@ -138,4 +138,4 @@ def test_write_skips_keys_inside_quoted_values_and_accepts_indented_headers(tmp_
 def test_record_key_and_is_number() -> None:
     assert VrmSinkRecord("VRM", "X", (), 0, 1, ".VRM").key == ("VRM", "X")
     assert [is_number(text) for text in ("0.85", "1", "-2e-3", "+.5", "5.")] == [True] * 5
-    assert not any(is_number(text) for text in ("inf", "nan", "abc", "", "1_0", "0x10", "\u0661", "1 "))
+    assert not any(is_number(text) for text in ("inf", "nan", "abc", "", "1_0", "0x10", "\u0661", "1 ", "1e999"))

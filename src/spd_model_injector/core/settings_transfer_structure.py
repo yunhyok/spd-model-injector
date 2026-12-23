@@ -306,10 +306,9 @@ def _material_edits(source: mmap.mmap, target: mmap.mmap, required: set[tuple[st
         if external & board.keys() or path is None or path != _external_material(target):
             names = ', '.join(sorted({name for _, name in external}))
             raise ValueError(f"Cannot resolve source stackup materials from a matching external material file: {names}.")
-    names = {name for _, name in required}
     edits, additions = [], []
     for key, models in donor.items():
-        if key[1] not in names:
+        if key not in required:
             continue
         model_texts = [model for _, _, model in models]
         if key not in board:

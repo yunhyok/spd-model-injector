@@ -43,9 +43,12 @@ def prepare_model_for_partialckt(raw_model: str, ext_nodes: Sequence[str]) -> st
     output_lines.extend(lines[:subckt_index])
 
     end_index = _find_ends(lines, header_end_index + 1, subckt_name)
+    body = lines[header_end_index + 1 : end_index]
+    if not any(line.strip() and not line.lstrip().startswith(("*", ";", "$")) for line in body):
+        raise ModelValidationError("SPICE .SUBCKT body is empty or contains only comments.")
     prepared_body: list[str] = []
     internal_nodes: set[str] = set()
-    for statement in _body_statements(lines[header_end_index + 1 : end_index]):
+    for statement in _body_statements(body):
         prepared, nodes = _prepare_statement(statement, port_map)
         prepared_body.extend(prepared)
         internal_nodes.update(node.casefold() for node in nodes if node.casefold() not in port_map)
@@ -56,6 +59,14 @@ def prepare_model_for_partialckt(raw_model: str, ext_nodes: Sequence[str]) -> st
             f"PartialCkt ExtNode '{collision}' collides with an internal SPICE node; mapping would short distinct nodes."
         )
     output_lines.extend(prepared_body)
+    for statement in _body_statements(lines[end_index + 1 :]):
+        first = statement[0].strip()
+        if not first or first.startswith(("*", ";", "$")) or re.fullmatch(r"\.end(?:\s+[$;].*)?", first, re.I):
+            continue
+        if first.split()[0].casefold() not in _NON_TOPOLOGY_DIRECTIVES:
+            raise ModelValidationError(f"Unsupported SPICE content after .ENDS: {first}")
+        prepared, _ = _prepare_statement(statement, port_map)
+        output_lines.extend(prepared)
 
     return "\n".join(output_lines).rstrip("\n") + "\n" if output_lines else ""
 

@@ -63,12 +63,14 @@ from spd_model_injector.core.spd import (
     infer_voltage,
     is_number,
     read_block_body,
+    select_primary_net_name,
     validate_port_requests,
 )
 from spd_model_injector.core.spice import ModelValidationError, prepare_model_for_partialckt
 from spd_model_injector.ui.model_library import ModelLibrary
+from spd_model_injector.ui.resistance import ResistanceTab
 from spd_model_injector.ui.settings_transfer import SettingsCopyDialog
-from spd_model_injector.ui.theme import apply_theme, section_title
+from spd_model_injector.ui.theme import NumericAwareItem, apply_theme, section_title
 from spd_model_injector.ui.workers import ExportWorker, ScanWorker
 
 
@@ -179,16 +181,6 @@ class ChannelTreeWidget(QTreeWidget):
                     self.selectionModel().select(saved, QItemSelectionModel.SelectionFlag.Select)
                 return
         super().mouseReleaseEvent(event)
-
-
-class NumericAwareItem(QTableWidgetItem):
-    """Sorts numerically when both cells hold numbers, so ``10`` comes after ``2``."""
-
-    def __lt__(self, other: QTableWidgetItem) -> bool:
-        mine, theirs = self.text(), other.text()
-        if is_number(mine) and is_number(theirs):
-            return float(mine) < float(theirs)
-        return mine < theirs
 
 
 @dataclass(frozen=True)
@@ -595,10 +587,14 @@ class MainWindow(QMainWindow):
         self.vrm_sink_workspace_action = QAction("VRM/Sink Setting", self)
         self.vrm_sink_workspace_action.setCheckable(True)
         self.vrm_sink_workspace_action.triggered.connect(lambda _checked=False: self._show_workspace(3))
+        self.resistance_workspace_action = QAction("Resistance Measurements", self)
+        self.resistance_workspace_action.setCheckable(True)
+        self.resistance_workspace_action.triggered.connect(lambda _checked=False: self._show_workspace(4))
         view_menu.addAction(self.model_workspace_action)
         view_menu.addAction(self.port_workspace_action)
         view_menu.addAction(self.dc_workspace_action)
         view_menu.addAction(self.vrm_sink_workspace_action)
+        view_menu.addAction(self.resistance_workspace_action)
         self.help_menu = self.menuBar().addMenu("Help")
         formats_action = QAction("Input File Formats", self)
         formats_action.triggered.connect(self.show_input_file_formats)
@@ -857,6 +853,9 @@ class MainWindow(QMainWindow):
         self.workspace_tabs.addTab(port_root, "Port Generation")
         self.workspace_tabs.addTab(dc_root, "DC Setting")
         self.workspace_tabs.addTab(vrm_root, "VRM/Sink Setting")
+        self.resistance_tab = ResistanceTab()
+        self.resistance_tab.export_requested.connect(self.export_spd_dialog)
+        self.workspace_tabs.addTab(self.resistance_tab, "Resistance Measurements")
         self.workspace_tabs.currentChanged.connect(self._workspace_changed)
         central = QWidget()
         central_layout = QVBoxLayout(central)
@@ -895,7 +894,8 @@ class MainWindow(QMainWindow):
                 else self.component_filter
             )
         else:
-            searches = {1: self.power_net_filter, 2: self.dc_net_filter, 3: self.vrm_sink_filter}
+            searches = {1: self.power_net_filter, 2: self.dc_net_filter, 3: self.vrm_sink_filter,
+                        4: self.resistance_tab.search}
             search = searches.get(self.workspace_tabs.currentIndex(), self.component_filter)
         search.setFocus()
         search.selectAll()
@@ -928,6 +928,7 @@ class MainWindow(QMainWindow):
             self.vrm_sink_table,
             self.vrm_sink_property_combo,
             self.vrm_sink_value_edit,
+            self.resistance_tab,
         ):
             widget.setEnabled(not busy)
         if hasattr(self, "clear_pending_ports_action") and self.clear_pending_ports_action is not None:
@@ -942,6 +943,7 @@ class MainWindow(QMainWindow):
         self.port_workspace_action.setChecked(index == 1)
         self.dc_workspace_action.setChecked(index == 2)
         self.vrm_sink_workspace_action.setChecked(index == 3)
+        self.resistance_workspace_action.setChecked(index == 4)
 
     def _show_workspace(self, index: int) -> None:
         self.workspace_tabs.setCurrentIndex(index)
@@ -1187,7 +1189,7 @@ class MainWindow(QMainWindow):
         record = self._net_record_map().get(net_name)
         if record is None:
             return False
-        return self.channel_activation_changes.get(net_name, record.selected)
+        return net_name in self.dc_settings or self.channel_activation_changes.get(net_name, record.selected)
 
     def _has_diff_channel_changes(self) -> bool:
         return tuple(self.diff_channels) != self.inventory.diff_channels
@@ -1231,7 +1233,7 @@ class MainWindow(QMainWindow):
         return tuple(
             PowerNetRecord(
                 net_name=record.net_name,
-                selected=self._effective_channel_active(record.net_name),
+                selected=self.channel_activation_changes.get(record.net_name, record.selected),
                 voltage=record.voltage,
                 ground_net=record.ground_net,
                 line_start_offset=record.line_start_offset,
@@ -1248,6 +1250,9 @@ class MainWindow(QMainWindow):
         effective_power_all = {record.net_name for record in self._effective_power_net_records()}
         for name in [net for net in self.dc_settings if net not in effective_power_all]:
             del self.dc_settings[name]
+        self.resistance_tab.set_inactive_nets({
+            r.net_name for r in self.inventory.net_records if not self._effective_channel_active(r.net_name)
+        })
         checked = set(self._selected_power_nets())
         power_nets = self._effective_power_nets()
         active_nets = self._effective_active_net_names()
@@ -1624,6 +1629,11 @@ class MainWindow(QMainWindow):
     def set_channels_active(self, net_names: list[str], active: bool) -> None:
         if self._busy or not net_names:
             return
+        if not active and any(name in self.dc_settings for name in net_names):
+            self._populate_channel_tree(preserve_expansion=True)
+            QMessageBox.warning(self, "Channel Activation",
+                                "Revert pending DC settings on these NETs before deactivating them.")
+            return
         duplicates = self._duplicate_net_names(net_names)
         if duplicates:
             QMessageBox.warning(self, "Channel Activation", f"Duplicate NET names cannot be edited unambiguously: {', '.join(duplicates)}")
@@ -1660,6 +1670,9 @@ class MainWindow(QMainWindow):
     def move_channels_to_group(self, net_names: list[str], target_group: str) -> None:
         if self._busy or target_group not in {"", "PowerNets"}:
             return
+        if self.inventory.diff_error:
+            QMessageBox.warning(self, "Channel Group", self.inventory.diff_error)
+            return
         duplicates = self._duplicate_net_names(net_names)
         if duplicates:
             QMessageBox.warning(self, "Channel Group", f"Duplicate NET names cannot be edited unambiguously: {', '.join(duplicates)}")
@@ -1694,6 +1707,9 @@ class MainWindow(QMainWindow):
     def pair_channels_as_differential(self, net_a: str, net_b: str) -> None:
         if self._busy:
             return
+        if self.inventory.diff_error:
+            QMessageBox.warning(self, "Differential Pair", self.inventory.diff_error)
+            return
         if net_a == net_b:
             QMessageBox.warning(self, "Differential Pair", "Select two different Signal channels to pair.")
             return
@@ -1713,6 +1729,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Differential Pair", "Selected channel already belongs to a differential pair.")
             return
         pair = DiffChannelRecord(name=format_diff_channel_name(net_a, net_b), net_a=net_a, net_b=net_b)
+        if any(existing.name == pair.name for existing in self.diff_channels):
+            QMessageBox.warning(self, "Differential Pair", f"Duplicate differential pair name: {pair.name}")
+            return
         self.diff_channels.append(pair)
         self._populate_channel_tree(preserve_expansion=True, expand_groups={""}, expand_pairs={pair.name})
         self._append_status(f"Paired differential channel: {net_a} / {net_b}")
@@ -1949,7 +1968,7 @@ class MainWindow(QMainWindow):
             voltage = float(voltage_for(name))
             orig = original_power.get(name)
             if (orig is not None and name not in self.channel_group_changes
-                    and orig.selected and orig.ground_net == ground and orig.voltage == format_voltage(voltage)):
+                    and orig.selected and record.selected and orig.ground_net == ground and orig.voltage == format_voltage(voltage)):
                 self.dc_settings.pop(name, None)  # identical to the file; nothing to write
                 unchanged += 1
                 continue
@@ -1961,7 +1980,14 @@ class MainWindow(QMainWindow):
         if skipped:
             message += f" ({skipped} skipped: same as Pairing NET)"
         self._append_status(message)
-        self._populate_dc_table()
+        self._refresh_dc_views()
+
+    def _refresh_dc_views(self) -> None:
+        if self.inventory.net_records:
+            self._populate_channel_tree(preserve_expansion=True)
+            self._sync_net_dependent_views()
+        else:
+            self._populate_dc_table()
 
     def revert_dc_selected(self) -> None:
         names = [name for name in self._selected_dc_nets() if name in self.dc_settings]
@@ -1969,14 +1995,14 @@ class MainWindow(QMainWindow):
             del self.dc_settings[name]
         if names:
             self._append_status(f"Reverted {len(names)} pending DC setting(s).")
-        self._populate_dc_table()
+        self._refresh_dc_views()
 
     def clear_dc_settings(self) -> None:
         count = len(self.dc_settings)
         self.dc_settings.clear()
         if count:
             self._append_status(f"Cleared {count} pending DC setting(s).")
-        self._populate_dc_table()
+        self._refresh_dc_views()
 
     def _show_dc_context_menu(self, position) -> None:
         row = self.dc_table.indexAt(position).row()
@@ -2292,6 +2318,7 @@ class MainWindow(QMainWindow):
         self._populate_dc_table()
         self.vrm_sink_filter.clear()
         self._populate_vrm_sink_table()
+        self.resistance_tab.load(self.spd_path, inventory)
         self._update_undo_component_change_action()
         self.progress.setValue(100)
         self.progress.setVisible(False)
@@ -2299,6 +2326,8 @@ class MainWindow(QMainWindow):
         message = f"Loaded {len(self.blocks)} PartialCkt blocks and {len(self.refdes_records)} RefDes records."
         self.status_label.setText(message)
         self._append_status(message)
+        if inventory.diff_error:
+            self._append_status(inventory.diff_error)
         if self.blocks:
             self.component_list.setCurrentRow(0)
             self._on_current_row_changed(self.component_list.currentRow())
@@ -2432,6 +2461,7 @@ class MainWindow(QMainWindow):
             self.replacements or self.refdes_component_changes or self.refdes_activation_status_changes
             or self.component_renames or self.component_clones or self._has_port_changes()
             or self.dc_settings or self.vrm_sink_settings or self._has_channel_changes()
+            or self.resistance_tab.changes or self.resistance_tab.enable_mode
         )
 
     def copy_settings_dialog(self) -> None:
@@ -2469,13 +2499,6 @@ class MainWindow(QMainWindow):
             return
         if self.spd_path is None:
             QMessageBox.warning(self, "Export", "Load an SPD file first.")
-            return
-        if self._batch_edit_pending:
-            QMessageBox.warning(
-                self,
-                "Pending Batch Edit",
-                "Use Validate/Convert to apply the pending batch model edit before exporting.",
-            )
             return
         default_path = str(self.spd_path.parent / f"{self.spd_path.stem}_injected.spd")
         path, _ = QFileDialog.getSaveFileName(self, "Export New SPD", default_path, "SPD files (*.spd);;All files (*)")
@@ -2577,7 +2600,17 @@ class MainWindow(QMainWindow):
         if self._busy:
             return
         try:
-            export_refdes_xlsx(output_path, self.effective_refdes_records(), source_path=self.spd_path)
+            records = self.effective_refdes_records()
+            if self.channel_group_changes or self.channel_activation_changes or self.dc_settings:
+                active = frozenset(self._effective_power_nets())
+                power = frozenset(r.net_name for r in self._effective_power_net_records())
+                ground = frozenset(r.net_name for r in self.inventory.net_records if r.group.lower() == "groundnets")
+                records = [
+                    replace(r, net_name=select_primary_net_name(
+                        r.ordered_net_names, active_power_nets=active, all_power_nets=power, all_ground_nets=ground
+                    )) if r.ordered_net_names else r for r in records
+                ]
+            export_refdes_xlsx(output_path, records, source_path=self.spd_path)
         except Exception as exc:
             message = f"RefDes Excel export failed: {exc}"
             self.status_label.setText(message)
@@ -2654,6 +2687,8 @@ class MainWindow(QMainWindow):
             channel_group_changes=dict(self.channel_group_changes),
             diff_channels=list(self.diff_channels) if self._has_diff_channel_changes() else None,
             inventory=self.inventory,
+            resistance_changes=self.resistance_tab.changes,
+            enable_resistance_mode=self.resistance_tab.enable_mode,
         )
         self._export_worker.moveToThread(self._export_thread)
         self._export_thread.started.connect(self._export_worker.run)

@@ -67,9 +67,11 @@ def test_main_window_places_refdes_list_in_right_side_work_area() -> None:
 
     tabs = window.workspace_tabs
     assert root is not tabs
-    assert tabs.count() == 4
+    assert tabs.count() == 5
     assert tabs.tabPosition() == QTabWidget.TabPosition.North
-    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Model & RefDes", "Port Generation", "DC Setting", "VRM/Sink Setting"]
+    assert [tabs.tabText(i) for i in range(tabs.count())] == [
+        "Model & RefDes", "Port Generation", "DC Setting", "VRM/Sink Setting", "Resistance Measurements"
+    ]
     assert work_splitter is not None
     assert work_splitter.orientation() == Qt.Orientation.Horizontal
     assert work_splitter.count() == 3
@@ -99,7 +101,7 @@ def test_main_window_places_refdes_list_in_right_side_work_area() -> None:
         "Apply VRM/Sink Property to Selected", "Revert Selected VRM/Sink Setting", "Clear Pending VRM/Sink Settings"
     ]
     assert [action.text() for action in menu_actions[6].menu().actions()] == [
-        "Model & RefDes", "Port Generation", "DC Setting", "VRM/Sink Setting"
+        "Model & RefDes", "Port Generation", "DC Setting", "VRM/Sink Setting", "Resistance Measurements"
     ]
     window.resize(900, 600)
     window.show()
@@ -116,6 +118,9 @@ def test_main_window_places_refdes_list_in_right_side_work_area() -> None:
     window.vrm_sink_workspace_action.trigger()
     assert window.workspace_tabs.currentIndex() == 3
     assert window.vrm_sink_workspace_action.isChecked() and not window.dc_workspace_action.isChecked()
+    window.resistance_workspace_action.trigger()
+    assert window.workspace_tabs.currentWidget() is window.resistance_tab
+    assert window.resistance_workspace_action.isChecked() and not window.vrm_sink_workspace_action.isChecked()
     window.model_workspace_action.trigger()
     assert window.workspace_tabs.currentIndex() == 0
     assert window.model_workspace_action.isChecked() and not window.port_workspace_action.isChecked()
@@ -975,7 +980,8 @@ def test_find_shortcut_follows_the_active_workspace() -> None:
     window.activateWindow()
     app.processEvents()
     try:
-        for tab, search in ((0, window.component_filter), (1, window.power_net_filter), (2, window.dc_net_filter), (3, window.vrm_sink_filter), (0, window.component_filter)):
+        for tab, search in ((0, window.component_filter), (1, window.power_net_filter), (2, window.dc_net_filter),
+                            (3, window.vrm_sink_filter), (4, window.resistance_tab.search), (0, window.component_filter)):
             window.workspace_tabs.setCurrentIndex(tab)
             search.setText("existing search")
             app.processEvents()

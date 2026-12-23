@@ -7,6 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QSplitter, QStyle, QStyleOptionViewItem
+from openpyxl import load_workbook
 
 from spd_model_injector.core.spd import DiffChannelRecord, scan_spd_inventory
 from spd_model_injector.ui.main_window import MainWindow
@@ -75,6 +76,39 @@ def test_channel_panel_sits_right_of_refdes_and_groups_pwr_gnd_signal_and_diff(t
     assert pair_item.text(0) == "[Diff] CLK_P / CLK_N"
     assert pair_item.checkState(0) == Qt.CheckState.PartiallyChecked
     assert "7 channels (3 active, 1 diff)" in window.channel_summary.text()
+    window.close()
+
+
+def test_pending_dc_activation_matches_channel_tree_ports_and_revert(tmp_path, monkeypatch):
+    _, window, _ = _load_window(tmp_path)
+    window._queue_dc_settings(["VDD_1"], lambda _: 1.65)
+    assert window._channel_net_items["VDD_1"].checkState(0) == Qt.CheckState.Checked
+    assert "VDD_1" in window._effective_power_nets()
+    warnings = []
+    monkeypatch.setattr("spd_model_injector.ui.main_window.QMessageBox.warning", lambda *a: warnings.append(a[2]))
+    window.set_channels_active(["VDD_1"], False)
+    assert "DC settings" in warnings[-1] and "VDD_1" in window.dc_settings
+    window.clear_dc_settings()
+    assert not window._effective_channel_active("VDD_1")
+    assert window._channel_net_items["VDD_1"].checkState(0) == Qt.CheckState.Unchecked
+    window.close()
+
+
+def test_excel_uses_staged_power_net_and_original_pin_order(tmp_path):
+    _, window, _ = _load_window(tmp_path, _BOARD.replace("!!1::SIG_A", "!!1::SIG_B").replace("!!2::DGND", "!!2::SIG_A"))
+    window.move_channels_to_group(["SIG_A"], "PowerNets")
+    window.set_channels_active(["SIG_A"], True)
+    out = tmp_path / "refs.xlsx"
+    window.export_refdes_excel(out)
+    book = load_workbook(out)
+    assert book.active["D2"].value == "SIG_A"
+    book.close()
+    window.move_channels_to_group(["SIG_B"], "PowerNets")
+    window.set_channels_active(["SIG_B"], True)
+    window.export_refdes_excel(out)
+    book = load_workbook(out)
+    assert book.active["D2"].value == "SIG_B"
+    book.close()
     window.close()
 
 

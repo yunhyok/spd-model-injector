@@ -54,7 +54,7 @@ def make_window(tmp_path):
 
     yield create
     for window in windows:
-        wait_until(lambda: not window.model_library.is_busy and window._export_thread is None)
+        wait_until(lambda w=window: not w.model_library.is_busy and w._export_thread is None)
         window.close()
         window.deleteLater()
     app.processEvents()

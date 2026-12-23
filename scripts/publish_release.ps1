@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.13.1",
+    [string]$Version = "0.14.0",
     [string]$Repo = "spd-model-injector"
 )
 

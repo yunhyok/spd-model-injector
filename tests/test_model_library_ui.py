@@ -1,7 +1,6 @@
 import os
 import threading
 import time
-from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -42,7 +41,7 @@ def windows(tmp_path, monkeypatch):
     yield app, create, settings
     for window in created:
         window.model_library.cancel_indexing()
-        _spin_until(app, lambda: not window.model_library.is_busy, "index thread cleanup")
+        _spin_until(app, lambda w=window: not w.model_library.is_busy, "index thread cleanup")
         window.close()
         window.deleteLater()
     app.processEvents()
@@ -234,7 +233,7 @@ def test_corrupt_or_missing_open_preserves_active_index_and_saved_path(windows, 
     corrupt = tmp_path / "corrupt.sqlite"
     corrupt.write_bytes(b"not a database")
     for candidate in (corrupt, tmp_path / "missing.sqlite"):
-        monkeypatch.setattr(library_ui.QFileDialog, "getOpenFileName", lambda *args: (str(candidate), ""))
+        monkeypatch.setattr(library_ui.QFileDialog, "getOpenFileName", lambda *args, path=candidate: (str(path), ""))
         panel.open_action.trigger()
         _spin_until(app, lambda: not panel.is_busy, "failed open")
         assert panel.index is previous

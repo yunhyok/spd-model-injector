@@ -6,10 +6,67 @@ from spd_model_injector.core.spd import (
     DcSetting,
     DiffChannelRecord,
     PortRequest,
+    VrmSinkSetting,
     format_diff_channel_name,
     scan_spd_inventory,
     write_spd_with_replacements,
 )
+
+
+@pytest.mark.parametrize("suffix, changes, expected", [
+    ('.VRM Name = "V1" OutputCurrent = 1\n.EndVRM\n',
+     {"vrm_sink_settings": [VrmSinkSetting("VRM", "V1", (("OutputCurrent", "3"),))]}, "OutputCurrent = 3"),
+    (".Connect C1 CAP Checked = 1\n.EndC\n", {"refdes_activation_status_changes": {"C1": "Disabled"}},
+     ".Connect C1 CAP Usage = 0b111000"),
+    (".PowerDC SimulationType = 1\n.EndPowerDC\n", {"enable_resistance_mode": True}, ".PowerDC SimulationType = 3"),
+])
+def test_diff_insertion_preserves_adjacent_edits(tmp_path, suffix, changes, expected):
+    source = tmp_path / "board.spd"
+    source.write_bytes((".NetList\nA\nB\n.EndNetList\n" + suffix).encode())
+    out = tmp_path / "out.spd"
+    pair = DiffChannelRecord("AB", "A", "B")
+    write_spd_with_replacements(source, out, [], {}, diff_channels=[pair], **changes)
+    assert scan_spd_inventory(out).diff_channels == (pair,)
+    assert expected in out.read_text()
+
+
+@pytest.mark.parametrize("section", [
+    '.DiffChannels\nCD "C" "D" Delay = 0ps\n.EndDiffChannels\n',
+    '.diffchannels\nCD "C" "D"\n.enddiffchannels\n',
+    '.DiffChannels\nPAIR "A" "B"\nPAIR "C" "D"\n.EndDiffChannels\n',
+])
+def test_unsupported_pairs_prevent_ambiguous_group_and_pair_edits(tmp_path, section):
+    source = tmp_path / "board.spd"
+    source.write_bytes((".NetList\nA\nB\nC\nD\n.EndNetList\n" + section).encode())
+    out = tmp_path / "out.spd"
+    inv = scan_spd_inventory(source)
+    assert inv.diff_error and not inv.diff_channels
+    with pytest.raises(ValueError, match="DiffChannels"):
+        write_spd_with_replacements(source, out, [], {}, channel_group_changes={"C": "PowerNets"})
+    with pytest.raises(ValueError, match="DiffChannels"):
+        write_spd_with_replacements(source, out, [], {}, diff_channels=[DiffChannelRecord("AB", "A", "B")])
+    assert not out.exists()
+
+
+def test_group_rebuild_and_activation_reject_ambiguous_netlist(tmp_path):
+    source = tmp_path / "board.spd"
+    out = tmp_path / "out.spd"
+    original = ".NetList\nMOVE\nDUP Color = BLUE\nDUP::Unselected Color = RED\n.EndNetList\n"
+    source.write_bytes(original.encode())
+    with pytest.raises(ValueError, match="Duplicate .NetList"):
+        write_spd_with_replacements(source, out, [], {}, channel_group_changes={"MOVE": "PowerNets"})
+    source.write_bytes((original + "  .NetList\nX\n  .EndNetList\n").encode())
+    with pytest.raises(ValueError, match="Unknown NET"):
+        write_spd_with_replacements(source, out, [], {}, channel_activation_changes={"MOVE": False})
+    assert not out.exists()
+
+
+def test_diff_ungroup_preserves_comments(tmp_path):
+    source = tmp_path / "pairs.spd"
+    source.write_bytes(b'.NetList\nA\nB\n.EndNetList\n.DiffChannels\n* keep this note\nAB "A" "B"\n.EndDiffChannels\n')
+    out = tmp_path / "out.spd"
+    write_spd_with_replacements(source, out, [], {}, diff_channels=[])
+    assert "* keep this note\n" in out.read_text() and not scan_spd_inventory(out).diff_channels
 
 
 _SAMPLE_SPD = (
