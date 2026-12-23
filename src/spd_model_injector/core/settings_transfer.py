@@ -13,6 +13,7 @@ from spd_model_injector.core.spd import (
     _ensure_output_is_not_source,
     _format_port_terminal,
     _normalize_newlines,
+    _package_node_base,
     _package_node_sort_key,
     read_spice_model,
     _source_signature,
@@ -202,8 +203,7 @@ def _port_models(line: str, source_refs: dict, target_refs: dict) -> tuple[str, 
 
 
 def _check_port_nodes(name: str, terminals: dict[str, list[str]]) -> None:
-    nodes = [re.split(r"!!|::", token, maxsplit=1)[0].casefold()
-             for tokens in terminals.values() for token in tokens]
+    nodes = [_package_node_base(token) for tokens in terminals.values() for token in tokens]
     if len(set(nodes)) != len(nodes):
         raise ValueError(f"Port {name} has duplicate or overlapping terminal nodes.")
 
@@ -301,6 +301,8 @@ def _port_edits(source, target, src_inv, dst_inv, src_refs, dst_refs):
                         lines[index] = ""
 
     text = "".join(lines)
+    if not text.endswith("\n"):
+        text += "\n"
     start = dst_inv.port_section_start_offset
     end = dst_inv.port_section_end_offset
     if start is None:

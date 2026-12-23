@@ -271,6 +271,25 @@ def test_save_as_then_update_adds_changes_and_deletes_without_changing_old_index
     assert original.read_bytes() == original_bytes
 
 
+@pytest.mark.parametrize("operation", ["build", "save_as"])
+def test_index_destination_cannot_replace_loaded_spd_with_another_extension(windows, tmp_path, monkeypatch, operation):
+    app, create, _ = windows
+    window = create()
+    root, _, original = _indexed(window, tmp_path)
+    panel = window.model_library
+    window.spd_path = tmp_path / "board.backup"
+    window.spd_path.write_bytes(b"original SPD")
+    if operation == "build":
+        panel.start_indexing(root, window.spd_path)
+    else:
+        monkeypatch.setattr(library_ui.QFileDialog, "getSaveFileName", lambda *args: (str(window.spd_path), ""))
+        panel.save_index_dialog()
+    _spin_until(app, lambda: not panel.is_busy, "rejecting SPD overwrite")
+    assert "source SPD" in panel.status.text()
+    assert panel.index_path == original.resolve()
+    assert window.spd_path.read_bytes() == b"original SPD"
+
+
 @pytest.mark.parametrize("failure", ["missing", "port_mismatch"])
 def test_unreadable_or_invalid_model_does_not_overwrite_editor(windows, tmp_path, failure):
     _, create, _ = windows

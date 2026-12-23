@@ -1,7 +1,8 @@
 from pathlib import Path
 
-from openpyxl import load_workbook
 import pytest
+from openpyxl import load_workbook
+from openpyxl.writer.excel import ExcelWriter
 
 from spd_model_injector.core import refdes_export
 from spd_model_injector.core.refdes_export import export_refdes_xlsx
@@ -82,3 +83,29 @@ def test_export_refdes_xlsx_preserves_existing_file_on_write_error(tmp_path: Pat
         )
     assert output_path.read_bytes() == b"existing workbook"
     assert [path.name for path in tmp_path.iterdir()] == ["refdes.xlsx"]
+
+
+def test_refdes_export_keeps_identifiers_as_literal_text(tmp_path):
+    output = tmp_path / "refdes.xlsx"
+    export_refdes_xlsx(output, [RefDesRecord("=1+1", "=C2", "Enabled", net_name="#N/A")])
+    sheet = load_workbook(output, data_only=True).active
+    assert [(cell.value, cell.data_type) for cell in sheet[2]] == [
+        ("=1+1", "s"), ("=C2", "s"), ("Enabled", "s"), ("#N/A", "s")
+    ]
+
+
+def test_failed_refdes_write_preserves_previous_workbook(tmp_path, monkeypatch):
+    output = tmp_path / "refdes.xlsx"
+    output.write_bytes(b"previous workbook")
+
+    write_data = ExcelWriter.write_data
+
+    def fail_save(self):
+        write_data(self)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ExcelWriter, "write_data", fail_save)
+    with pytest.raises(OSError, match="disk full"):
+        export_refdes_xlsx(output, [])
+    assert output.read_bytes() == b"previous workbook"
+    assert not list(tmp_path.glob(".refdes-*"))

@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
-from spd_model_injector.core.spd import scan_spd_inventory, write_spd_with_replacements
+from spd_model_injector.core.spd import read_block_body, scan_spd_inventory, write_spd_with_replacements
 from spd_model_injector.ui.main_window import MainWindow
 
 
@@ -115,3 +115,55 @@ def test_clone_writer_rejects_invalid_or_unknown_identities(tmp_path: Path) -> N
     inv = scan_spd_inventory(no_part)
     with pytest.raises(ValueError, match=r"lacks a \.Part"):
         write_spd_with_replacements(no_part, output, inv.blocks, {}, component_clones={"Y": "X"})
+
+
+def test_clone_and_reassign_adjacent_connect_keep_both_edits(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_bytes(_board().encode())
+    inv = scan_spd_inventory(source)
+    clone = replace(inv.blocks[1], component_name="C3", clone_source_name="C2")
+    write_spd_with_replacements(
+        source, output, [*inv.blocks, clone], {"C3": "R 1 2 3\n"}, component_clones={"C3": "C2"},
+        refdes_component_changes={"X1": "C3"}, inventory=inv,
+    )
+    saved = scan_spd_inventory(output)
+    assert ".Part C3 W=2\n" in output.read_text()
+    assert saved.refdes_records[0].component_name == saved.blocks[-1].component_name == "C3"
+    assert read_block_body(output, saved.blocks[-1]) == "R 1 2 3\n"
+
+
+@pytest.mark.parametrize("last_part", [False, True])
+def test_clone_at_eof_without_line_break(tmp_path, last_part):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    part = ".Part C1 W=1\n"
+    model = ".PartialCkt C1 ExtNode = 1 2\nR 1 2 1\n.EndPartialCkt\n"
+    source.write_bytes(((model + part if last_part else part + model).rstrip()).encode())
+    inv = scan_spd_inventory(source)
+    write_spd_with_replacements(source, output, inv.blocks, {}, component_clones={"C2": "C1"})
+    assert "\n.Part C2 W=1\n" in output.read_text()
+    assert [block.component_name for block in scan_spd_inventory(output).blocks] == ["C1", "C2"]
+
+
+@pytest.mark.parametrize("name", ["C1", "c1"])
+def test_clone_cannot_reuse_renamed_original(tmp_path, name):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_bytes(_board().encode())
+    first, second = scan_spd_inventory(source).blocks
+    renamed = replace(first, component_name="C9", source_component_name="C1")
+    clone = replace(second, component_name=name, clone_source_name="C2")
+    with pytest.raises(ValueError, match="already exists|collision"):
+        write_spd_with_replacements(source, output, [renamed, second, clone], {},
+                                    component_renames={"C1": "C9"}, component_clones={name: "C2"})
+    assert not output.exists()
+
+
+def test_reverted_synthetic_clone_uses_disk_body_independently(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_bytes(_board().encode())
+    inv = scan_spd_inventory(source)
+    clone = replace(inv.blocks[0], component_name="C3", clone_source_name="C1")
+    write_spd_with_replacements(source, output, [*inv.blocks, clone], {"C1": "R 1 2 99\n"},
+                                component_clones={"C3": "C1"})
+    bodies = {block.component_name: read_block_body(output, block) for block in scan_spd_inventory(output).blocks}
+    assert bodies["C1"] == "R 1 2 99\n"
+    assert bodies["C3"] == "R 1 2 1\n"

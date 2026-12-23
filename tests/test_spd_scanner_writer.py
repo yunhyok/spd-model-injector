@@ -458,6 +458,41 @@ def test_write_spd_replaces_refdes_activation_status_and_preserves_connect_attri
     )
 
 
+@pytest.mark.parametrize("status, expected", [("Enabled", "+ Usage = 0b1000\n"), ("Automatic", "")])
+def test_uses_connect_header_continuations_for_activation(tmp_path, status, expected):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    header = '.Connect X1 CAP Note = "Keep Usage = untouched"\n'
+    tail = "+ Checked = 1\n1 $Package.Node1!!1::VDD\n.EndC\n"
+    source.write_bytes((header + "+ Usage = 0b111000\n" + tail).replace("\n", "\r\n").encode())
+    inv = scan_spd_inventory(source)
+    record, = inv.refdes_records
+    assert record.activation_status == "Disabled"
+    assert read_connect_nodes(source, record)[0].pin == "1"
+    write_spd_with_replacements(source, output, [], {}, inventory=inv,
+                                refdes_component_changes={"X1": "NEW"},
+                                refdes_activation_status_changes={"X1": status})
+    assert output.read_text() == header.replace("CAP", "NEW") + expected + tail
+    assert scan_spd_inventory(output).refdes_records[0].activation_status == status
+
+
+def test_removing_usage_preserves_other_continuation_fields_and_quoted_text(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    text = '.Connect X1 CAP\n+ Note = "Usage = 0b111000" Usage = 0b1000 Checked = 1\n.EndC\n'
+    source.write_text(text)
+    write_spd_with_replacements(source, output, [], {}, refdes_activation_status_changes={"X1": "Automatic"})
+    assert output.read_text() == text.replace(" Usage = 0b1000", "")
+    assert scan_spd_inventory(output).refdes_records[0].activation_status == "Automatic"
+
+
+def test_duplicate_usage_fields_do_not_write_ambiguous_changes(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_text(".Connect X1 CAP Usage = 0b1000\n+ Usage = 0b111000\n.EndC\n")
+    assert scan_spd_inventory(source).refdes_records[0].activation_status == "Unknown"
+    with pytest.raises(ValueError, match="Duplicate Usage"):
+        write_spd_with_replacements(source, output, [], {}, refdes_activation_status_changes={"X1": "Enabled"})
+    assert not output.exists()
+
+
 def test_write_spd_combines_partialckt_body_and_refdes_component_changes(tmp_path: Path) -> None:
     spd_path = tmp_path / "board.spd"
     output_path = tmp_path / "board_out.spd"
@@ -889,11 +924,16 @@ def test_missing_ports_require_one_complete_netlist(tmp_path: Path, netlist: str
     assert output.read_bytes() == b"previous output"
 
 
-def test_generate_port_rejects_duplicate_package_node_base(tmp_path: Path) -> None:
+@pytest.mark.parametrize("nodes", [
+    "1 $Package.Node1!!1::VDD\n2 $Package.Node1!!2::DGND\n",
+    "1 $Package.Node1::VDD\n2 $Package.Node1::DGND\n",
+    "1 $Package.Node1!!1::VDD\n2 $PACKAGE.NODE1!!2::DGND\n",
+])
+def test_generate_port_rejects_duplicate_package_node_base(tmp_path: Path, nodes: str) -> None:
     source = tmp_path / "duplicate-node.spd"
     output = tmp_path / "duplicate-node-out.spd"
     source.write_text(
-        ".Connect C1 CAP Checked = 1\n1 $Package.Node1!!1::VDD\n2 $Package.Node1!!2::DGND\n.EndC\n"
+        f".Connect C1 CAP Checked = 1\n{nodes}.EndC\n"
         ".Port\nPort1_OLD::VDD Auto\n.EndPort\n"
         ".NetList\nVDD -> PowerNets\nDGND -> GroundNets\n.EndNetList\n",
         encoding="utf-8",
@@ -904,3 +944,44 @@ def test_generate_port_rejects_duplicate_package_node_base(tmp_path: Path) -> No
         write_spd_with_replacements(source, output, inventory.blocks, {}, refdes_records=inventory.refdes_records,
                                     port_requests=[PortRequest("C1", "VDD", "DGND")], inventory=inventory)
     assert output.read_text(encoding="utf-8") == "sentinel"
+
+
+def test_generate_port_rejects_ambiguous_refdes(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    connect = ".Connect X1 CAP\n1 $Package.Node1!!1::VDD\n2 $Package.Node2!!2::GND\n.EndC\n"
+    source.write_text(connect * 2 + ".NetList\nVDD -> PowerNets\nGND -> GroundNets\n.EndNetList\n")
+    with pytest.raises(ValueError, match="Duplicate RefDes"):
+        write_spd_with_replacements(source, output, [], {}, port_requests=[PortRequest("X1", "VDD", "GND")])
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("header", ["Sense_VDD", "  Port2::VDD"])
+def test_port_deletion_rejects_ambiguous_boundary(tmp_path, header):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_text(".Port\nPort1 Auto\n+ PositiveTerminal $Package.Node1!!1::VDD\n"
+                      f"{header} Auto\n+ PositiveTerminal $Package.Node2!!2::GND\n.EndPort\n")
+    output.write_bytes(b"previous output")
+    with pytest.raises(ValueError, match="Port"):
+        write_spd_with_replacements(source, output, [], {}, port_deletions=["Port1"])
+    assert output.read_bytes() == b"previous output"
+
+
+def test_existing_linked_ports_follow_rename_reassignment_and_pending_edits(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_text(
+        ".PartialCkt CAP ExtNode = 1 2\n.EndPartialCkt\n"
+        ".Connect X1 CAP\n.EndC\n.Connect X2 CAP\n.EndC\n.Port\n"
+        'Port1 Auto GenFromCktInstance="X1" GenFromCktModel="CAP"\n'
+        'Port2 Auto GenFromCktInstance="X2" GenFromCktModel = "CAP"\n'
+        'Port3 Auto GenFromCktInstance="X1" GenFromCktModel="CAP"\n'
+        'Port4_X1::VDD Auto Note="CAP" GenFromCktModel="CAP"\n.EndPort\n'
+    )
+    inv = scan_spd_inventory(source)
+    write_spd_with_replacements(source, output, inv.blocks, {}, inventory=inv, component_renames={"CAP": "NEW"},
+                                refdes_component_changes={"X2": "OTHER"}, port_enabled_changes={"Port1": False},
+                                port_deletions=["Port3"])
+    text = output.read_text()
+    assert 'Port1 Disabled Auto GenFromCktInstance="X1" GenFromCktModel="NEW"\n' in text
+    assert 'Port2 Auto GenFromCktInstance="X2" GenFromCktModel = "OTHER"\n' in text
+    assert 'Port3' not in text
+    assert 'Port4_X1::VDD Auto Note="CAP" GenFromCktModel="CAP"\n' in text

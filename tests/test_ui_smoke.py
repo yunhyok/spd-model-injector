@@ -369,6 +369,36 @@ def test_main_window_refdes_excel_export_uses_changed_components(tmp_path: Path)
     ]
 
 
+def test_refdes_excel_export_guards_busy_and_loaded_spd(tmp_path: Path, monkeypatch) -> None:
+    QApplication.instance() or QApplication([])
+    window = MainWindow()
+    source = tmp_path / "source.spd"
+    original = b".Connect X1 CAP Usage = 0b1000\n.EndC\n"
+    source.write_bytes(original)
+    window._pending_spd_path = source
+    window._scan_finished(scan_spd_inventory(source))
+    warnings = []
+    dialogs = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+
+    def choose_source(*args):
+        dialogs.append(args)
+        return str(source), "All files (*)"
+
+    monkeypatch.setattr("spd_model_injector.ui.main_window.QFileDialog.getSaveFileName", choose_source)
+    window._set_busy(True)
+    assert not window.export_refdes_action.isEnabled()
+    window.export_refdes_dialog()
+    window.export_refdes_excel(tmp_path / "busy.xlsx")
+    assert not dialogs and not (tmp_path / "busy.xlsx").exists()
+    window._set_busy(False)
+    window.export_refdes_action.trigger()
+    assert len(dialogs) == len(warnings) == 1 and "source SPD" in warnings[0]
+    assert source.read_bytes() == original
+    window.export_refdes_excel(tmp_path / "missing" / "refdes.xlsx")
+    assert len(warnings) == 2 and "failed" in window.status_label.text()
+
+
 def test_main_window_imports_refdes_status_excel_with_legacy_header(tmp_path: Path) -> None:
     QApplication.instance() or QApplication([])
     window = MainWindow()

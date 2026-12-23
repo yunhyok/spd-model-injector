@@ -90,6 +90,12 @@ def _metadata(text: str) -> tuple[str, str]:
     return " ".join(dict.fromkeys(names)), "\n".join(comments)
 
 
+def _replace_index(temporary: str, destination: Path) -> None:
+    if destination.exists() and destination.resolve().suffix.casefold() in _EXTENSIONS | {".spd"}:
+        raise FileExistsError("The index destination is an existing source model or SPD file.")
+    os.replace(temporary, destination)
+
+
 def build_index(
     root: Path,
     index_path: Path,
@@ -133,13 +139,9 @@ def build_index(
                     raise ValueError("Model links outside the library are not indexed.")
                 subcircuit, comments = _metadata(read_model_text(path))
                 if subcircuit:
-                    if path.resolve() == index_path.resolve():
-                        raise FileExistsError("The index destination is a source model file.")
                     result.entries.append(ModelEntry(path, path.relative_to(root).as_posix(), subcircuit, comments))
                 else:
                     result.skipped += 1
-            except FileExistsError:
-                raise
             except (OSError, ValueError) as error:
                 result.skipped += 1
                 result.warnings.append(f"{path.relative_to(root)}: {error}")
@@ -171,7 +173,7 @@ def build_index(
         check_cancelled()
         if Path(temporary).stat().st_size > MAX_INDEX_BYTES:
             raise ValueError("Model library index exceeds the 256 MiB size limit.")
-        os.replace(temporary, index_path)
+        _replace_index(temporary, index_path)
     except sqlite3.Error as error:
         raise ValueError(f"Could not write model library index: {error}") from error
     finally:
@@ -280,7 +282,7 @@ def save_index_as(
                 _check_cancelled(cancelled)
                 output.write(chunk)
         _check_cancelled(cancelled)
-        os.replace(temporary, destination)
+        _replace_index(temporary, destination)
     finally:
         Path(temporary).unlink(missing_ok=True)
     return index

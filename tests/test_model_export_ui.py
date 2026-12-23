@@ -4,7 +4,9 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtGui import QDropEvent
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 from spd_model_injector.core.spd import scan_spd_inventory
 from spd_model_injector.core.spice import prepare_model_for_partialckt
@@ -112,3 +114,76 @@ def test_export_error_is_reported_and_existing_files_are_preserved(window, tmp_p
     assert len(warnings) == 1
     assert "SPICE export failed:" in window.status_label.text()
     assert output.read_bytes() == before
+
+
+def test_pending_batch_survives_filter_and_blocks_spd_export(window, tmp_path, monkeypatch):
+    output = tmp_path / "out.spd"
+    window.editor.setPlainText("Cstaged A B 5u")
+    window.component_list.item(1).setSelected(True)
+    draft = ".SUBCKT CAP P N\nCbatch P N 2u\n.ENDS CAP\n"
+    window.editor.setPlainText(draft)
+    for query in ("P", "CAP"):
+        window.component_filter.setText(query)
+        assert window.editor.toPlainText() == draft
+        assert len(window.selected_component_blocks()) == 2
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: pytest.fail("unexpected save dialog"))
+    window.export_spd_dialog()
+    window.export_spd(output)
+    assert len(warnings) == 2 and all("Validate/Convert" in warning for warning in warnings)
+    assert window._export_thread is None and not output.exists()
+    window.validate_current_text()
+    assert not window._batch_edit_pending
+    assert window.replacements == {"CAP": "Cbatch A B 2u\n", "EMPTY": "Cbatch 1 2 2u\n"}
+
+
+def test_reserved_original_name_cannot_be_reused_by_another_component(window, monkeypatch):
+    replies = iter(["NEW", "cap", "", "CAP", "", "CAP"])
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+
+    def get_name(*args, **kwargs):
+        name = next(replies)
+        return name, bool(name)
+
+    monkeypatch.setattr(QInputDialog, "getText", get_name)
+    window.rename_current_component()
+    window.component_list.setCurrentRow(1)
+    window.clone_current_component()
+    window.rename_current_component()
+    assert len(warnings) == 2
+    assert window.component_renames == {"CAP": "NEW"} and not window.component_clones
+    window.component_list.setCurrentRow(0)
+    window.rename_current_component()
+    assert not window.component_renames
+    assert [block.component_name for block in window.blocks] == ["CAP", "EMPTY"]
+
+
+def test_clone_read_failure_keeps_model_and_list_in_sync(window, monkeypatch):
+    window.spd_path.rename(window.spd_path.with_suffix(".moved"))
+    monkeypatch.setattr(window, "_prompt_component_name", lambda *args: "CLONE")
+    window.clone_current_component()
+    assert "Could not clone" in window.validation_label.text()
+    assert not window.component_clones and not window.replacements
+    assert len(window.blocks) == window.component_list.count() == 2
+
+
+@pytest.mark.parametrize("entry", ["dialog", "drop"])
+def test_import_bom_model_and_reject_binary_without_replacing_editor(window, tmp_path, monkeypatch, entry):
+    model = tmp_path / "cap.mod"
+    model.write_text(".SUBCKT CAP P N\nC1 P N 7u\n.ENDS CAP\n", encoding="utf-8-sig")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(model), ""))
+    for attempt in range(2):
+        if attempt:
+            model.write_bytes(b"\0" + model.read_bytes())
+        if entry == "dialog":
+            window.import_model_dialog()
+        else:
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(str(model))])
+            event = QDropEvent(QPointF(), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+            window.editor.dropEvent(event)
+        assert window.replacements == {"CAP": "C1 A B 7u\n"}
+        assert window.editor.toPlainText() == "C1 A B 7u\n"
+    assert "binary data" in window.validation_label.text()

@@ -142,6 +142,8 @@ def test_write_dc_settings_rejects_duplicate_and_stale_netlist(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("name, expected", [
+    ("+3_3V", 3.3), ("VDD_1_8V", 1.8), ("VDD_0_85V", 0.85), ("-12V", -12.0),
+    ("-0.75V", -0.75), ("-1V8", -1.8), ("-0_9V/1", -0.9),
     ("ADC_VDD085_DCPHY0/1", 0.85), ("ADC_VDD075_CLKMON_CPU_GPU/0", 0.75), ("ADC_VDD18_PCIE1/1", 1.8),
     ("VDD12_IO/3", 1.2), ("VDD105_CORE", 1.05), ("VCC33/0", 3.3), ("AVDD_1V8_PLL", 1.8), ("VDD_0P75", 0.75),
     ("XDCPHY2_VREG_0P4V/3", 0.4), ("VDD_1.2V", 1.2), ("VBUS_5V", 5.0), ("VDD9/12", None),
@@ -149,3 +151,14 @@ def test_write_dc_settings_rejects_duplicate_and_stale_netlist(tmp_path: Path) -
 ])
 def test_infer_voltage_from_net_name(name: str, expected: float | None) -> None:
     assert infer_voltage(name) == expected
+
+
+def test_netlist_comments_are_not_power_or_ground_nets(tmp_path):
+    source = tmp_path / "in.spd"
+    source.write_text(".NetList\nGND -> GroundNets\n * ground\nVDD -> PowerNets\n"
+                      "* supply\n* -> GroundNets\nAUX\n.EndNetList\n")
+    inventory = scan_spd_inventory(source)
+    assert inventory.ground_nets == ("GND",)
+    assert inventory.power_nets == ("VDD", "AUX")
+    assert [record.net_name for record in inventory.power_net_records] == ["VDD", "AUX"]
+    assert "*" not in inventory.net_names

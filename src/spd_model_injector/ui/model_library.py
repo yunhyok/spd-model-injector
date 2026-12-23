@@ -13,6 +13,7 @@ from spd_model_injector.core.model_library import (
     LibraryIndex, LibraryIndexCancelled, build_index, load_index, read_model_text,
     save_index_as, search_entries,
 )
+from spd_model_injector.core.spd import _ensure_output_is_not_source
 from spd_model_injector.ui.theme import section_title
 
 
@@ -29,9 +30,12 @@ class IndexThread(QThread):
         self.root = root
         self.destination = destination
         self.source = source
+        self.spd_path = getattr(parent.window(), "spd_path", None)
 
     def run(self) -> None:
         try:
+            if self.spd_path is not None and (self.root is not None or self.source is not None):
+                _ensure_output_is_not_source(self.spd_path, self.destination)
             if self.root is not None:
                 index = build_index(
                     self.root, self.destination,

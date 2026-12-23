@@ -292,6 +292,20 @@ def test_build_cannot_overwrite_a_source_model(tmp_path: Path) -> None:
     assert source.read_text(encoding="utf-8") == MODEL
 
 
+def test_save_index_as_protects_model_and_spd_files(tmp_path: Path) -> None:
+    source = model(tmp_path, "part.MOD")
+    board = tmp_path / "board.spd"
+    board.write_bytes(b"source board")
+    index = tmp_path / "index.sqlite"
+    library.build_index(tmp_path, index)
+    for destination in (source, board):
+        before = destination.read_bytes()
+        with pytest.raises(FileExistsError):
+            library.save_index_as(index, destination)
+        assert destination.read_bytes() == before
+    assert not list(tmp_path.glob(".model-index-*"))
+
+
 def test_directory_links_are_not_traversed(tmp_path: Path) -> None:
     root = tmp_path / "models"
     model(root, "good.mod")

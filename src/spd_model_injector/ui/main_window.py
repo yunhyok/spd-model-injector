@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from spd_model_injector import __version__
+from spd_model_injector.core.model_library import read_model_text
 from spd_model_injector.core.refdes_export import export_refdes_xlsx
 from spd_model_injector.core.spd import (
     DcSetting,
@@ -118,8 +119,8 @@ class DropModelEditor(QPlainTextEdit):
                 if not path.is_file():
                     continue
                 try:
-                    text = path.read_text(encoding="utf-8", errors="replace")
-                except OSError as exc:
+                    text = read_model_text(path)
+                except (OSError, ValueError) as exc:
                     self.fileDropError.emit(f"Could not read {path.name}: {exc}")
                     event.acceptProposedAction()
                     return
@@ -905,10 +906,9 @@ class MainWindow(QMainWindow):
         for action in (self.load_action, self.validate_action, self.revert_action, self.export_action):
             action.setEnabled(not busy)
         self.copy_settings_action.setEnabled(not busy and self.spd_path is not None)
-        if self.export_refdes_action is not None:
-            self.export_refdes_action.setEnabled(not busy and bool(self.refdes_records))
-        if self.import_refdes_status_action is not None:
-            self.import_refdes_status_action.setEnabled(not busy and bool(self.refdes_records))
+        for action in (self.export_refdes_action, self.import_refdes_status_action):
+            if action is not None:
+                action.setEnabled(not busy and bool(self.refdes_records))
         if self.undo_component_change_action is not None:
             self.undo_component_change_action.setEnabled(not busy and bool(self.refdes_component_undo_stack))
         for button in (self.import_button, self.validate_button, self.revert_button):
@@ -2293,10 +2293,6 @@ class MainWindow(QMainWindow):
         self.vrm_sink_filter.clear()
         self._populate_vrm_sink_table()
         self._update_undo_component_change_action()
-        if self.export_refdes_action is not None:
-            self.export_refdes_action.setEnabled(bool(self.refdes_records))
-        if self.import_refdes_status_action is not None:
-            self.import_refdes_status_action.setEnabled(bool(self.refdes_records))
         self.progress.setValue(100)
         self.progress.setVisible(False)
         self._set_busy(False)
@@ -2331,6 +2327,12 @@ class MainWindow(QMainWindow):
 
     def _apply_component_filter(self, text: str) -> None:
         needle = text.strip().lower()
+        if self._batch_edit_pending and any(
+            needle not in block.component_name.lower() for block in self.selected_component_blocks()
+        ):
+            self.component_filter.clear()
+            self._show_validation("Use Validate/Convert or Revert before filtering out batch targets.", error=True)
+            return
         blocked = self.component_list.blockSignals(True)
         for row in range(self.component_list.count()):
             item = self.component_list.item(row)
@@ -2340,7 +2342,8 @@ class MainWindow(QMainWindow):
                 item.setSelected(False)
         self.component_list.blockSignals(blocked)
         self._update_component_header()
-        self._on_component_selection_changed()
+        if not self._batch_edit_pending:
+            self._on_component_selection_changed()
 
     def _update_component_header(self) -> None:
         total = self.component_list.count()
@@ -2357,8 +2360,8 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            text = Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
+            text = read_model_text(Path(path))
+        except (OSError, ValueError) as exc:
             self._show_validation(f"Could not read {Path(path).name}: {exc}", error=True)
             return
         self.import_model_text(text)
@@ -2453,7 +2456,17 @@ class MainWindow(QMainWindow):
             self._set_busy(False)
             dialog.deleteLater()
 
+    def _batch_edit_blocks_export(self) -> bool:
+        if not self._batch_edit_pending:
+            return False
+        QMessageBox.warning(
+            self, "Pending SPD Edits", "Use Validate/Convert or Revert on the pending batch model edit before exporting."
+        )
+        return True
+
     def export_spd_dialog(self) -> None:
+        if self._busy or self._batch_edit_blocks_export():
+            return
         if self.spd_path is None:
             QMessageBox.warning(self, "Export", "Load an SPD file first.")
             return
@@ -2537,6 +2550,8 @@ class MainWindow(QMainWindow):
         self._append_status(message)
 
     def export_refdes_dialog(self) -> None:
+        if self._busy:
+            return
         if not self.refdes_records:
             QMessageBox.information(self, "Export RefDes Excel", "No RefDes records are loaded.")
             return
@@ -2559,7 +2574,16 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Export RefDes Excel", str(exc))
 
     def export_refdes_excel(self, output_path: str | Path) -> None:
-        export_refdes_xlsx(output_path, self.effective_refdes_records())
+        if self._busy:
+            return
+        try:
+            export_refdes_xlsx(output_path, self.effective_refdes_records(), source_path=self.spd_path)
+        except Exception as exc:
+            message = f"RefDes Excel export failed: {exc}"
+            self.status_label.setText(message)
+            self._append_status(message)
+            QMessageBox.warning(self, "Export RefDes Excel", message)
+            return
         message = f"Exported RefDes Excel: {output_path}"
         self.status_label.setText(message)
         self._append_status(message)
@@ -2598,7 +2622,7 @@ class MainWindow(QMainWindow):
         )
 
     def export_spd(self, output_path: str | Path) -> None:
-        if self.spd_path is None or self._busy:
+        if self.spd_path is None or self._busy or self._batch_edit_blocks_export():
             if self._busy:
                 message = "Busy: wait for the current scan or export to finish before exporting."
                 self.status_label.setText(message)
@@ -2954,6 +2978,7 @@ class MainWindow(QMainWindow):
 
     def _prompt_component_name(self, title: str, current: str = "") -> str | None:
         existing = {block.component_name.casefold() for block in self.blocks}
+        existing.update(origin.casefold() for origin, renamed in self.component_renames.items() if renamed != current)
         while True:
             name, accepted = QInputDialog.getText(self, title, "Component Name", text=current)
             if not accepted:
@@ -2978,13 +3003,18 @@ class MainWindow(QMainWindow):
             return
         source_name = source.component_name
         source_origin = source.source_component_name or source.clone_source_name or source_name
-        clone = replace(source, component_name=name, clone_source_name=source_origin)
+        body = self.replacements.get(source_name)
+        if body is None and self.spd_path is not None:
+            try:
+                body = read_block_body(self.spd_path, source)
+            except OSError as exc:
+                self._show_validation(f"Could not clone {source_name}: {exc}", error=True)
+                return
+        clone = replace(source, component_name=name, source_component_name=None, clone_source_name=source_origin)
         self.blocks.append(clone)
         self.component_clones[name] = source_origin
-        if source_name in self.replacements:
-            self.replacements[name] = self.replacements[source_name]
-        elif self.spd_path is not None:
-            self.replacements[name] = read_block_body(self.spd_path, source)
+        if body is not None:
+            self.replacements[name] = body
         item = QListWidgetItem()
         item.setData(Qt.ItemDataRole.UserRole, name)
         self.component_list.addItem(item)

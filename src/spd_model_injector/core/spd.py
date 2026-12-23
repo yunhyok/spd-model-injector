@@ -20,8 +20,6 @@ _END_CONNECT_RE = re.compile(r"^\.EndC(?:\s|$)", re.IGNORECASE)
 # (for example ``A10`` or ``LGA_A10``) for DUT/LGA packages.  Requiring the
 # package-node token avoids mistaking ``Usage = ...`` or ``.EndC`` for a pin.
 _CONNECT_NODE_RE = re.compile(r"^\s*[A-Za-z0-9_./+-]+\s+(\$Package\.Node\S*)(?:\s|$)", re.IGNORECASE)
-_USAGE_RE = re.compile(r"\bUsage\s*=\s*(\S+)", re.IGNORECASE)
-_USAGE_ASSIGNMENT_RE = re.compile(r"\s+Usage\s*=\s*\S+", re.IGNORECASE)
 _GROUND_TOKEN_RE = re.compile(r"^(?:[A-Z]?GND[A-Z0-9]*|[A-Z]?VSS[A-Z0-9]*|[A-Z]?GROUND[A-Z0-9]*)$")
 _POWER_TOKEN_RE = re.compile(
     r"^(?:VDD[A-Z0-9]*|VCC[A-Z0-9]*|VPP[A-Z0-9]*|VNN[A-Z0-9]*|VEE[A-Z0-9]*|"
@@ -109,7 +107,7 @@ class PortRecord:
     negative_node_count: int
     header_start_offset: int
     header_end_offset: int
-    record_end_offset: int
+    record_end_offset: int | None
     header_line: str
 
 
@@ -267,6 +265,12 @@ def scan_spd_inventory(path: str | Path, progress_callback: ProgressCallback | N
             line_text = _decode_line(raw_line)
 
             if active_connect is not None:
+                if (line_start == active_connect.connect_line_end_offset and line_text.lstrip().startswith("+")
+                        and not _CONNECT_NODE_RE.match(line_text)):
+                    header = active_connect.connect_line + line_text
+                    active_connect = replace(active_connect, connect_line=header, connect_line_end_offset=handle.tell(),
+                                             activation_status=_activation_status(header))
+                    continue
                 if _END_CONNECT_RE.match(_strip_newline(line_text)):
                     finish_active_connect(line_start + len(raw_line))
                     continue
@@ -434,7 +438,13 @@ def validate_port_requests(
     inv = inventory or scan_spd_inventory(source_path)
     if revalidate_metadata:
         _validate_port_metadata(Path(source_path), inv)
-    records = {record.refdes_name: record for record in (refdes_records or inv.refdes_records)}
+    requested = {request.instance for request in requests}
+    records = {}
+    for record in refdes_records or inv.refdes_records:
+        if record.refdes_name in requested:
+            if record.refdes_name in records:
+                raise ValueError(f"Duplicate RefDes makes Port generation ambiguous: {record.refdes_name}")
+            records[record.refdes_name] = record
     existing = set(inv.existing_port_keys)
     seen: set[tuple[str, str]] = set()
     resolved: list[tuple[PortRequest, RefDesRecord, tuple[str, ...], tuple[str, ...]]] = []
@@ -470,7 +480,7 @@ def validate_port_requests(
         nodes = read_connect_nodes(source_path, record)
         target = tuple(sorted((node.token for node in nodes if node.net_name == request.target_net), key=_package_node_sort_key))
         reference = tuple(sorted((node.token for node in nodes if node.net_name == request.reference_net), key=_package_node_sort_key))
-        bases = [node.token.split("!!", 1)[0] for node in nodes]
+        bases = [_package_node_base(node.token) for node in nodes]
         if not target or not reference:
             raise ValueError(f"RefDes {request.instance} does not map both selected NETs to Package.Node terminals.")
         if len(set(bases)) != len(bases):
@@ -478,6 +488,10 @@ def validate_port_requests(
         seen.add(key)
         resolved.append((request, record, target, reference))
     return sorted(resolved, key=lambda item: item[0].instance)
+
+
+def _package_node_base(token: str) -> str:
+    return re.split(r"!!|::", token, maxsplit=1)[0].casefold()
 
 
 def _package_node_sort_key(token: str) -> tuple[int, int | str]:
@@ -585,6 +599,9 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                 positive_tokens: list[str] = []
                 negative_tokens: list[str] = []
                 for line in body.splitlines():
+                    if line.strip() and not line.lstrip().startswith(("+", "*")):
+                        record_end = None  # An unrecognized header could belong to another Port.
+                        break
                     if re.search(r"\bPositiveTerminal\b", line, re.IGNORECASE):
                         terminal = "positive"
                     elif re.search(r"\bNegativeTerminal\b", line, re.IGNORECASE):
@@ -775,9 +792,9 @@ def _validate_port_metadata(path: Path, inventory: SpdInventory) -> None:
 
 
 _VOLTAGE_NAME_PATTERNS = (
-    re.compile(r"(?<![0-9.])(\d+)[VP](\d+)(?![0-9])", re.IGNORECASE),  # 1V8, 0P75, 3V3, 1P8V
-    re.compile(r"(?<![0-9.])(\d+)\.(\d+)(?![0-9])"),  # 1.2, 0.75V
-    re.compile(r"(?<![0-9.])(\d+)V(?![0-9A-Z])", re.IGNORECASE),  # 5V, 12V
+    re.compile(r"(?<![0-9.])([+-]?\d+)[VP](\d+)(?![0-9])", re.IGNORECASE),  # 1V8, 0P75, 3V3, 1P8V
+    re.compile(r"(?<![0-9.])([+-]?\d+)(?:\.|_(?=\d+V(?![0-9A-Z])))(\d+)(?![0-9])", re.IGNORECASE),  # 1.2, +3_3V
+    re.compile(r"(?<![0-9.])([+-]?\d+)V(?![0-9A-Z])", re.IGNORECASE),  # 5V, -12V
     re.compile(r"(?<![0-9])(\d{2,3})(?![0-9])"),  # VDD085 -> 0.85, VDD18 -> 1.8, VDD105 -> 1.05
 )
 
@@ -797,7 +814,7 @@ def infer_voltage(net_name: str) -> float | None:
             value = float(f"0.{digits[1:]}") if digits[0] == "0" else float(f"{digits[0]}.{digits[1:]}")
         else:
             value = float(f"{groups[0]}.{groups[1]}")
-        return value if value > 0 else None
+        return value if value != 0 and math.isfinite(value) else None
     return None
 
 
@@ -1010,6 +1027,19 @@ def _replace_port_enabled(header: str, enabled: bool) -> str:
     return prefix + (state or " Disabled") + suffix
 
 
+def _update_linked_port_model(header: str, components: Mapping[str, str]) -> str:
+    fields = {match[1].lower(): match for match in _PROPERTY_RE.finditer(header)}
+    instance, model = fields.get("genfromcktinstance"), fields.get("genfromcktmodel")
+    if not instance or not model:
+        return header
+    component = components.get(instance[2].strip('"'))
+    if component is None:
+        return header
+    if '"' in component:
+        raise ValueError("Port model names cannot contain quotes.")
+    return header[:model.start(2)] + f'"{component}"' + header[model.end(2):]
+
+
 def read_block_body(path: str | Path, block: PartialCktBlock) -> str:
     with Path(path).open("rb") as handle:
         handle.seek(block.body_start_offset)
@@ -1130,15 +1160,16 @@ def write_spd_with_replacements(
 
     renames = dict(component_renames or {})
     clones = dict(component_clones or {})
-    by_name = {block.component_name: block for block in blocks}
-    by_name.update({block.source_component_name: block for block in blocks if block.source_component_name})
+    originals = [block for block in blocks if block.clone_source_name is None]
+    by_name = {block.component_name: block for block in originals}
+    by_name.update({block.source_component_name: block for block in originals if block.source_component_name})
+    reserved_names = {name.casefold() for name in by_name}
+    synthetic = {block.component_name: block.clone_source_name for block in blocks if block.clone_source_name is not None}
     identity_names = (*renames, *renames.values(), *clones, *clones.values())
     if any(not name or any(char.isspace() for char in name) for name in identity_names):
         raise ValueError("Component names must be non-empty single tokens.")
     effective_names = {block.component_name for block in blocks}
-    known_names = {block.component_name for block in blocks}
-    known_names.update(block.source_component_name for block in blocks if block.source_component_name)
-    if any(source not in known_names for source in renames):
+    if any(source not in by_name for source in renames):
         raise ValueError("Unknown component rename source.")
     rename_targets = set(renames.values())
     renamed_current_names = {
@@ -1152,43 +1183,34 @@ def write_spd_with_replacements(
     if rename_targets & set(clones):
         raise ValueError("Component clone/rename collision.")
     part_entries = _find_part_entries(source_path, set(clones.values()) | set(renames))
+    clone_insertions: dict[int, list[str]] = {}
     for new_name, source_name in clones.items():
         source_block = by_name.get(source_name)
         if source_block is None:
             raise ValueError(f"Unknown clone source: {source_name}")
-        if new_name in known_names:
-            # The UI may include the synthetic clone block in ``blocks``.
-            if not any(block.component_name == new_name and block.clone_source_name == source_name for block in blocks):
-                raise ValueError(f"Component already exists: {new_name}")
+        if new_name.casefold() in reserved_names or synthetic.get(new_name, source_name) != source_name:
+            raise ValueError(f"Component already exists: {new_name}")
         part = part_entries.get(source_name)
         if part is None:
             raise ValueError(f"Clone source lacks a .Part definition: {source_name}")
         _, part_end, part_lines = part
-        insertion = _rename_part_lines(part_lines, new_name)
-        prior = replacement_by_offset.get(part_end)
-        replacement_by_offset[part_end] = ((prior[0] if prior and prior[1] == part_end else "") + insertion, part_end)
+        clone_insertions.setdefault(part_end, []).append(_rename_part_lines(part_lines, new_name))
         body = replacements.get(new_name)
-        if body is None:
+        if body is None and new_name not in synthetic:
             body = replacements.get(source_block.component_name)
         if body is None:
             body = read_block_body(source_path, source_block)
         header = _rename_partial_header(source_block.header_lines, new_name)
         clone_text = "\n".join(header) + "\n" + _prepare_replacement_body(body, source_block.ext_nodes) + ".EndPartialCkt\n"
-        offset = source_block.block_end_offset
-        prior = replacement_by_offset.get(offset)
-        replacement_by_offset[offset] = ((prior[0] if prior and prior[1] == offset else "") + clone_text, offset)
+        clone_insertions.setdefault(source_block.block_end_offset, []).append(clone_text)
 
     # Rename the header range for each identity-bearing PartialCkt block.
-    for block in blocks:
+    for block in originals:
         old_name = block.source_component_name or block.component_name
         new_name = renames.get(old_name)
         if new_name and old_name != new_name:
             header_text = "\n".join(_rename_partial_header(block.header_lines, new_name)) + "\n"
-            prior = replacement_by_offset.get(block.block_start_offset)
-            replacement_by_offset[block.block_start_offset] = (
-                (prior[0] if prior and prior[1] == block.block_start_offset else "") + header_text,
-                block.body_start_offset,
-            )
+            replacement_by_offset[block.block_start_offset] = (header_text, block.body_start_offset)
 
     # Part definitions (including + continuation lines) are edited in-place.
     for old_name, new_name in renames.items():
@@ -1197,15 +1219,27 @@ def write_spd_with_replacements(
             continue
         start, end, lines = part
         renamed_part = _rename_part_lines(lines, new_name)
-        prior = replacement_by_offset.get(start)
-        if prior is not None and prior[1] != start:
+        if start in replacement_by_offset:
             raise ValueError("Overlapping component definition edits.")
-        replacement_by_offset[start] = ((prior[0] if prior else "") + renamed_part, end)
+        replacement_by_offset[start] = (renamed_part, end)
 
+    deletion_names = set(port_deletions or ())
+    enabled_changes = dict(port_enabled_changes or {})
+    dc_list = list(dc_settings or ())
+    vrm_list = list(vrm_sink_settings or ())
+    act_changes = dict(channel_activation_changes or {})
+    grp_changes = dict(channel_group_changes or {})
+    diff_list = None if diff_channels is None else tuple(diff_channels)
+    inv = inventory
+    if inv is None and (port_requests or deletion_names or enabled_changes or dc_list or vrm_list
+                        or act_changes or grp_changes or diff_list is not None
+                        or refdes_component_changes or renames):
+        inv = scan_spd_inventory(source)
+    changed_components = {}
     if refdes_component_changes or refdes_activation_status_changes or renames:
         component_changes = refdes_component_changes or {}
         status_changes = refdes_activation_status_changes or {}
-        records = refdes_records if refdes_records is not None else scan_spd_inventory(source).refdes_records
+        records = refdes_records if refdes_records is not None else (inv or scan_spd_inventory(source)).refdes_records
         for record in records:
             new_component = component_changes.get(record.refdes_name) or renames.get(record.component_name)
             new_status = status_changes.get(record.refdes_name)
@@ -1216,6 +1250,7 @@ def write_spd_with_replacements(
             connect_line = record.connect_line
             if new_component is not None:
                 connect_line = _replace_connect_component(connect_line, new_component)
+                changed_components[record.refdes_name] = new_component
             if new_status is not None:
                 connect_line = _replace_connect_activation_status(connect_line, new_status)
             replacement_by_offset[record.connect_line_start_offset] = (
@@ -1223,38 +1258,30 @@ def write_spd_with_replacements(
                 record.connect_line_end_offset,
             )
 
-    deletion_names = tuple(dict.fromkeys(port_deletions or ()))
-    enabled_changes = dict(port_enabled_changes or {})
-    dc_list = list(dc_settings or ())
-    vrm_list = list(vrm_sink_settings or ())
-    act_changes = dict(channel_activation_changes or {})
-    grp_changes = dict(channel_group_changes or {})
-    diff_list = None if diff_channels is None else tuple(diff_channels)
-    needs_inv = bool(
-        port_requests or deletion_names or enabled_changes or dc_list or vrm_list
-        or act_changes or grp_changes or diff_list is not None
-    )
-    inv = inventory or (scan_spd_inventory(source) if needs_inv else None)
     if inv is not None:
         _validate_port_metadata(source, inv)
         records = {record.name: record for record in inv.port_records}
-        unknown = (set(deletion_names) | set(enabled_changes)) - set(records)
+        unknown = (deletion_names | set(enabled_changes)) - set(records)
         if unknown:
             raise ValueError(f"Unknown Port: {', '.join(sorted(unknown))}")
-        overlap = set(deletion_names) & set(enabled_changes)
+        overlap = deletion_names & set(enabled_changes)
         if overlap:
             raise ValueError(f"Cannot delete and change activation for the same Port: {', '.join(sorted(overlap))}")
         if any(type(enabled) is not bool for enabled in enabled_changes.values()):
             raise ValueError("Port activation values must be boolean.")
-        for name in deletion_names:
-            record = records[name]
-            replacement_by_offset[record.header_start_offset] = ("", record.record_end_offset)
-        for name, enabled in enabled_changes.items():
-            record = records[name]
-            replacement_by_offset[record.header_start_offset] = (
-                _replace_port_enabled(record.header_line, enabled),
-                record.header_end_offset,
-            )
+        for name, record in records.items():
+            if name in deletion_names:
+                if record.record_end_offset is None:
+                    raise ValueError(f"Cannot safely determine the end of Port {name}.")
+                replacement_by_offset[record.header_start_offset] = ("", record.record_end_offset)
+                continue
+            header = record.header_line
+            if changed_components:
+                header = _update_linked_port_model(header, changed_components)
+            if name in enabled_changes:
+                header = _replace_port_enabled(header, enabled_changes[name])
+            if header != record.header_line:
+                replacement_by_offset[record.header_start_offset] = (header, record.header_end_offset)
 
     nets_by_name: dict[str, list[NetRecord]] = {}
     if inv is not None:
@@ -1447,6 +1474,16 @@ def write_spd_with_replacements(
                 _apply_vrm_sink_setting(record.line, changes) + "\n",
                 record.line_end_offset,
             )
+
+    # An insertion can share its offset with a replacement of the following record.
+    for offset, additions in clone_insertions.items():
+        if offset == source_signature[2]:
+            with source.open("rb") as handle:
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) not in (b"\n", b"\r"):
+                    additions.insert(0, "\n")
+        following, end = replacement_by_offset.get(offset, ("", offset))
+        replacement_by_offset[offset] = ("".join(additions) + following, end)
 
     cursor = 0
     for start_offset, (_, end_offset) in sorted(replacement_by_offset.items()):
@@ -1685,12 +1722,25 @@ def _replace_connect_component(line: str, component_name: str) -> str:
     return f"{match.group(1)}{component_name}{match.group(3)}"
 
 
+def _usage_fields(text: str) -> list[re.Match[str]]:
+    return [match for match in _PROPERTY_RE.finditer(text) if match[1].lower() == "usage"]
+
+
 def _replace_connect_activation_status(line: str, activation_status: str) -> str:
     usage = _usage_for_activation_status(activation_status)
+    fields = _usage_fields(line)
+    if len(fields) > 1:
+        raise ValueError("Duplicate Usage properties in .Connect header.")
+    if fields:
+        field = fields[0]
+        if usage is not None:
+            return line[:field.start(2)] + usage + line[field.end(2):]
+        before, after = line[:field.start()].rstrip(" \t"), line[field.end():]
+        if before.rpartition("\n")[2].strip() == "+" and not after.partition("\n")[0].strip():
+            return before[:before.rfind("\n") + 1] + after.partition("\n")[2]
+        return before + after
     if usage is None:
-        return _USAGE_ASSIGNMENT_RE.sub("", line, count=1)
-    if _USAGE_ASSIGNMENT_RE.search(line):
-        return re.sub(r"(Usage\s*=\s*)\S+", rf"\g<1>{usage}", line, count=1, flags=re.IGNORECASE)
+        return line
     match = re.match(r"^(\.Connect\s+\S+\s+\S+)(.*)$", line, re.IGNORECASE | re.DOTALL)
     if not match:
         raise ValueError(f"Invalid .Connect line: {_strip_newline(line)}")
@@ -1708,10 +1758,12 @@ def _usage_for_activation_status(activation_status: str) -> str | None:
 
 
 def _activation_status(attributes: str) -> str:
-    match = _USAGE_RE.search(attributes)
-    if not match:
+    fields = _usage_fields(attributes)
+    if not fields:
         return "Automatic"
-    usage = match.group(1)
+    if len(fields) > 1:
+        return "Unknown"
+    usage = fields[0][2]
     if usage == "0b1000":
         return "Enabled"
     if usage == "0b111000":

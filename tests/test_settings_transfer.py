@@ -268,6 +268,14 @@ def test_copies_ports_when_target_has_no_port_section(paths):
     assert b"PositiveTerminal $Package.Node20!!1::SIG\n" in output.read_bytes()
 
 
+def test_port_copy_terminates_eof_marker_before_target_netlist(paths):
+    source, target, output = paths
+    source.write_bytes(source.read_bytes().partition(b".EndPort")[0] + b".EndPort")
+    copy_spd_settings(source, target, output, _PORTS_ONLY)
+    assert b".EndPort\n.NetList\n" in output.read_bytes()
+    assert scan_spd_inventory(output).port_records[0].name == "Port7_C1::SIG"
+
+
 def test_port_copy_replaces_unsupported_old_target_terminals(paths):
     source, target, output = paths
     original = target.read_bytes().replace(b"+ PositiveTerminal $Package.Node20!!1::SIG", b"+ PositiveTerminal $OtherPackage.Node20")
