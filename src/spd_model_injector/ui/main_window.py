@@ -877,6 +877,7 @@ class MainWindow(QMainWindow):
         self.workspace_tabs.addTab(dc_root, "DC Setting")
         self.workspace_tabs.addTab(vrm_root, "VRM/Sink Setting")
         self.resistance_tab = ResistanceTab()
+        self.resistance_tab.power_button.clicked.connect(self._add_power_measurements)
         self.resistance_tab.export_requested.connect(self.export_spd_dialog)
         self.workspace_tabs.addTab(self.resistance_tab, "Resistance Measurements")
         self.workspace_tabs.currentChanged.connect(self._workspace_changed)
@@ -1655,6 +1656,17 @@ class MainWindow(QMainWindow):
     def _duplicate_net_names(self, net_names: list[str]) -> list[str]:
         counts = Counter(record.net_name for record in self.inventory.net_records)
         return sorted({name for name in net_names if counts[name] > 1})
+
+    def _add_power_measurements(self) -> None:
+        nets = self._effective_power_nets()
+        if not nets:
+            QMessageBox.information(self, "Add by PWR", "Activate PWR channels in the Channel List first.")
+            return
+        duplicates = self._duplicate_net_names(list(nets))
+        if duplicates:
+            QMessageBox.warning(self, "Add by PWR", f"Duplicate PWR channel names: {', '.join(duplicates)}")
+            return
+        self.resistance_tab.add_power(nets, self.refdes_by_component)
 
     def _pending_net_conflict(self, removed: set[str]) -> bool:
         if any(s.net_name in removed or s.ground_net in removed for s in self.dc_settings.values()):

@@ -30,6 +30,15 @@ The app scans `.PartialCkt` / `.EndPartialCkt` blocks, lets you select a compone
 - Add, edit and delete PowerDC resistance measurements, including component pins and DC-R limits.
 - Write output as UTF-8 with LF line endings.
 
+## Add resistance measurements by active PWR channel (0.15.0)
+
+1. Check the active PWR channels in **Model & RefDes → CHANNEL LIST**. The batch includes all active PWR channels, even those hidden by a search. Pending channel and component changes apply.
+2. Open **Resistance Measurements → Add by PWR…**. Choose the **Source (+)** and **Destination (−)** components once. Leave both **RefDes** fields at **All connected** or choose a specific instance on either side.
+3. Review the matching RefDes and pin counts for each channel. Each distinct source and destination pair on the same NET creates one **Partial** measurement using all its pins on that NET. The app skips missing connections and pairs that would connect a RefDes to itself.
+4. Set the shared model, switches and optional DC-R limit. **Add** shows the number of new rows. Review the selected rows, then use **Export New SPD**.
+
+The preview skips saved and pending measurements that already cover all pins in the same direction. Select **Include existing connections with new names** to add another set without changing those rows. Large batches (10,000 measurements or 500,000 pin mappings and above) require confirmation. Choose a specific RefDes to reduce the count.
+
 ## Large SPD files (0.14.1)
 
 - The status bar reports the current scan, validation or write stage. Byte counts refer to the source file for that stage.

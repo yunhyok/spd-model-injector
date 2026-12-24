@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFrame,
     QGridLayout,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -29,17 +30,23 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
 )
 
 from spd_model_injector.core.resistance import (
     MODELS,
     Measurement,
+    PowerChannel,
     Terminal,
     build_resistance_edits,
+    measurement_name,
+    plan_power_channels,
+    power_measurements,
     terminal_nodes,
 )
-from spd_model_injector.core.spd import SpdInventory, is_number
+from spd_model_injector.core.spd import RefDesRecord, SpdInventory, is_number
 from spd_model_injector.ui.theme import section_title
 
 
@@ -66,11 +73,21 @@ def _restore_selection(view: QAbstractItemView, rows, selected) -> None:
         view.scrollTo(first)
 
 
+def _search_combo() -> QComboBox:
+    combo = QComboBox()
+    combo.setEditable(True)
+    combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    combo.setMinimumContentsLength(10)
+    combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+    return combo
+
+
 class TerminalEditor:
     def __init__(self, grid: QGridLayout, row: int, side: str, nets: dict[str, tuple[str, ...]],
                  terminal: Terminal | None, tab: ResistanceTab) -> None:
-        self.refdes = QComboBox()
-        self.net = QComboBox()
+        self.refdes = _search_combo()
+        self.net = _search_combo()
         self.pins = QLineEdit()
         self.pins.setMaxLength(2**31 - 1)
         self.pins.setPlaceholderText("All pins")
@@ -85,12 +102,6 @@ class TerminalEditor:
         for col, (widget, label) in enumerate(((self.refdes, "RefDes"), (self.net, "NET"), (self.pins, "Pins")), 1):
             widget.setAccessibleName(f"{side} {label}")
             grid.addWidget(widget, row, col)
-        for combo in (self.refdes, self.net):
-            combo.setEditable(True)
-            combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(10)
-            combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
         self.refdes.addItems(list(nets))
         self.refdes.setCurrentIndex(-1)
         self.refdes.lineEdit().setPlaceholderText("Choose RefDes")
@@ -164,30 +175,174 @@ class TerminalEditor:
         dialog.deleteLater()
 
 
+class PowerConnections(QFrame):
+    count_changed = Signal(int)
+    ALL = "All connected"
+
+    def __init__(self, tab: ResistanceTab, active_nets: tuple[str, ...], groups: dict[str, list[RefDesRecord]]) -> None:
+        super().__init__(tab)
+        self.tab = tab
+        self.nets = active_nets
+        active = set(active_nets)
+        self.groups = {
+            name: [r for r in records if not active.isdisjoint(r.net_names)]
+            for name, records in groups.items()
+        }
+        self.channels: list[PowerChannel] = []
+        self.total = 0
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(section_title("ACTIVE PWR · CONNECTIONS"))
+        grid = QGridLayout()
+        grid.addWidget(QLabel("Component"), 0, 1)
+        grid.addWidget(QLabel("RefDes"), 0, 2)
+        grid.setColumnStretch(1, 3)
+        grid.setColumnStretch(2, 2)
+        layout.addLayout(grid)
+        self.source, self.source_ref = self._endpoint(grid, 1, "Source (+)")
+        self.destination, self.destination_ref = self._endpoint(grid, 2, "Destination (−)")
+        note = QLabel("Each RefDes pair uses all pins on the same active PWR channel. Missing connections are skipped.")
+        note.setWordWrap(True)
+        note.setProperty("muted", True)
+        layout.addWidget(note)
+        self.preview = QTableWidget(0, 4)
+        self.preview.setAccessibleName("Active PWR connections")
+        self.preview.setHorizontalHeaderLabels(["PWR channel", "Source (pins)", "Destination (pins)", "Result"])
+        self.preview.verticalHeader().hide()
+        self.preview.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.preview.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.preview.setAlternatingRowColors(True)
+        self.preview.setWordWrap(False)
+        layout.addWidget(self.preview, 1)
+        self.summary = QLabel(f"{len(active_nets)} active PWR channels · Choose both components to preview connections.")
+        if not self.source.count():
+            self.summary.setText("No component pins are connected to the active PWR channels.")
+        self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+        self.include_existing = QCheckBox("Include existing connections with new names")
+        self.include_existing.setEnabled(False)
+        self.include_existing.toggled.connect(self._render)
+        layout.addWidget(self.include_existing)
+
+    def _endpoint(self, grid: QGridLayout, row: int, label: str):
+        component, refdes = _search_combo(), _search_combo()
+        component.setAccessibleName(f"{label} component")
+        refdes.setAccessibleName(f"{label} RefDes")
+        grid.addWidget(QLabel(label), row, 0)
+        grid.addWidget(component, row, 1)
+        grid.addWidget(refdes, row, 2)
+        component.addItems(sorted(name for name, records in self.groups.items() if records))
+        component.setCurrentIndex(-1)
+        component.lineEdit().setPlaceholderText("Choose component")
+        refdes.setEnabled(False)
+
+        def populate(name):
+            records = self.groups.get(name, ())
+            with QSignalBlocker(refdes):
+                refdes.clear()
+                if records:
+                    refdes.addItem(self.ALL)
+                    refdes.addItems([r.refdes_name for r in records])
+                refdes.setEnabled(bool(records))
+            self._refresh()
+
+        component.currentTextChanged.connect(populate)
+        refdes.currentTextChanged.connect(self._refresh)
+        return component, refdes
+
+    def _records(self, component, refdes):
+        records = self.groups.get(component.currentText(), ())
+        name = refdes.currentText()
+        return records if name == self.ALL else [r for r in records if r.refdes_name == name]
+
+    def _refresh(self):
+        sources = self._records(self.source, self.source_ref)
+        destinations = self._records(self.destination, self.destination_ref)
+        self.channels = []
+        try:
+            if sources and destinations:
+                self.channels = plan_power_channels(
+                    self.tab.path, self.tab.inventory, self.tab.changes, self.nets, sources, destinations
+                )
+            self._render()
+        except (ValueError, OSError) as exc:
+            self._render()
+            self.summary.setText(str(exc))
+
+    def _render(self):
+        def pins(side):
+            return ", ".join(f"{name} ({count})" for name, count in side.items()) or "—"
+
+        linked = existing = total = 0
+        self.preview.setRowCount(len(self.channels))
+        for row, channel in enumerate(self.channels):
+            pairs = channel.pair_count
+            skipped = 0 if self.include_existing.isChecked() else len(channel.existing)
+            linked += bool(pairs)
+            existing += len(channel.existing)
+            total += pairs - skipped
+            if not pairs:
+                result = "Same RefDes" if channel.sources and channel.destinations else "Not connected"
+            else:
+                result = f"Add {pairs - skipped}" if pairs > skipped else "Already measured"
+            for col, text in enumerate((channel.net, pins(channel.sources), pins(channel.destinations), result)):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                self.preview.setItem(row, col, item)
+        self.summary.setText(
+            f"{len(self.nets)} active PWR · {linked} connected · {existing} existing pairs · {total} to add"
+            if self.channels else "Choose a valid source and destination component and RefDes."
+        )
+        self.total = total
+        self.include_existing.setEnabled(bool(existing))
+        self.count_changed.emit(total)
+
+    def confirm_size(self) -> bool:
+        pins = sum(c.pin_count(self.include_existing.isChecked()) for c in self.channels)
+        if self.total < 10_000 and pins < 500_000:
+            return True
+        return QMessageBox.question(
+            self, "Large measurement batch",
+            f"Add {self.total:,} measurements with {pins:,} pin mappings?\n\n"
+            "This can take significant time and memory. Choose a specific RefDes on either side to reduce the count.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        ) == QMessageBox.StandardButton.Yes
+
+
 class MeasurementDialog(QDialog):
-    def __init__(self, tab: ResistanceTab, selected: list[int]) -> None:
+    def __init__(self, tab: ResistanceTab, selected: list[int], power: PowerConnections | None = None) -> None:
         super().__init__(tab)
         self.tab = tab
         self.selected = selected
+        self.power = power
         batch = len(selected) > 1
         initial = tab.value(selected[0]) if selected else Measurement("", None, None)
-        self.setWindowTitle(f"Edit {len(selected)} measurements" if batch else
+        self.setWindowTitle("Add by active PWR" if power else f"Edit {len(selected)} measurements" if batch else
                             "Edit measurement" if selected else "Add measurement")
-        self.resize(700, 320)
+        if power:
+            screen = tab.screen().availableGeometry()
+            self.resize(min(790, screen.width() - 24), min(640, screen.height() - 48))
+        else:
+            self.resize(700, 320)
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
+        if power:
+            layout.addWidget(power, 1)
         layout.addWidget(section_title("POWERDC · RESISTANCE MEASUREMENT"))
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         layout.addLayout(grid)
         self.name = QLineEdit(initial.name)
         self.name.setAccessibleName("Resistance name")
-        if not batch:
+        if not batch and not power:
             grid.addWidget(QLabel("Resistance name"), 0, 0)
             grid.addWidget(self.name, 0, 1, 1, 3)
             if not selected:
                 self.name.setPlaceholderText("Leave blank to generate a name from the terminals")
-        else:
+        elif batch:
             layout.addWidget(QLabel("Names and pin mappings stay unchanged. Only the fields you set will be applied."))
 
         def choice(label, items, current, row, column):
@@ -208,6 +363,8 @@ class MeasurementDialog(QDialog):
             models[initial.model] = f"Original ({initial.model})"
         flags = {True: "Yes", False: "No"}
         self.mode = choice("Type", {"Partial": "Partial", "Loop": "Loop"}, initial.mode, 1, 0)
+        if power:
+            self.mode.setEnabled(False)
         self.model = choice("Model", models, initial.model, 1, 2)
         self.enabled = choice("Enabled", flags, initial.enabled, 2, 0)
         self.short_vrm = choice("Short VRM", flags, initial.short_vrm, 2, 2)
@@ -228,7 +385,7 @@ class MeasurementDialog(QDialog):
             grid.addWidget(self.clear_spec, 4, 3)
 
         self.terminals = []
-        if not batch:
+        if not batch and not power:
             layout.addSpacing(4)
             layout.addWidget(section_title("TERMINALS"))
             if selected and (not initial.positive or not initial.negative):
@@ -248,34 +405,56 @@ class MeasurementDialog(QDialog):
                 note.setProperty("muted", True)
                 note.setWordWrap(True)
                 layout.addWidget(note)
-        layout.addStretch()
+        if not power:
+            layout.addStretch()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
         ok.setText("Apply" if selected else "Add")
         ok.setProperty("primary", True)
+        if power:
+            def show_count(count):
+                ok.setEnabled(count > 0)
+                ok.setText(f"Add {count}" if count else "Add")
+
+            power.count_changed.connect(show_count)
+            show_count(0)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def keyPressEvent(self, event) -> None:
+        # Enter in a searchable endpoint should only confirm the text, not the whole batch.
+        if self.power and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.power.isAncestorOf(self.focusWidget()):
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def accept(self) -> None:
         fields = {key: combo.currentData() for key, combo in (
             ("mode", self.mode), ("model", self.model), ("enabled", self.enabled),
             ("short_vrm", self.short_vrm), ("other_ckt", self.other_ckt)
         ) if combo.currentData() is not None}
-        if len(self.selected) < 2:
+        if len(self.selected) < 2 and not self.power:
             fields["name"] = self.name.text().strip()
             if self.terminals:
                 positive, negative = (editor.value() for editor in self.terminals)
                 fields.update(positive=positive, negative=negative)
                 if not self.selected and not fields["name"]:
-                    prefix = positive.refdes if positive.refdes == negative.refdes else f"{positive.refdes}_{negative.refdes}"
-                    suffix = positive.net if positive.net == negative.net else f"{positive.net}_{negative.net}"
-                    fields["name"] = f"RESI_{prefix}_{suffix}"
+                    fields["name"] = measurement_name(positive, negative)
         spec = self.spec.text().strip()
         if self.clear_spec.isChecked() or spec or len(self.selected) < 2:
             fields["max_resistance"] = "" if self.clear_spec.isChecked() else spec
         try:
-            self.tab.apply(self.selected, fields)
+            if self.power:
+                if not self.power.total or not self.power.confirm_size():
+                    return
+                rows = power_measurements(
+                    self.power.channels, self.tab.inventory.resistance, self.tab.changes,
+                    include_existing=self.power.include_existing.isChecked(), **fields,
+                )
+                self.tab.add_measurements(rows)
+            else:
+                self.tab.apply(self.selected, fields)
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Resistance Measurements", str(exc))
             return
@@ -419,11 +598,16 @@ class ResistanceTab(QFrame):
         layout.addWidget(self.hint)
         actions = QHBoxLayout()
         self.add_button = QPushButton("Add…")
+        self.power_button = QPushButton("Add by PWR…")
+        self.power_button.setToolTip("Create measurements for all active PWR channels shared by two components")
         self.edit_button = QPushButton("Edit Selected…")
         self.delete_button = QPushButton("Delete Selected")
         self.revert_button = QPushButton("Revert Selected")
         self.clear_button = QPushButton("Clear Pending")
-        for button, callback in ((self.add_button, self.add), (self.edit_button, self.edit_selected),
+        actions.addWidget(self.add_button)
+        self.add_button.clicked.connect(self.add)
+        actions.addWidget(self.power_button)
+        for button, callback in ((self.edit_button, self.edit_selected),
                                  (self.delete_button, self.delete_selected), (self.revert_button, self.revert_selected),
                                  (self.clear_button, self.clear)):
             button.clicked.connect(callback)
@@ -487,6 +671,7 @@ class ResistanceTab(QFrame):
             r.net_names for r in self.inventory.refdes_records
         )
         self.add_button.setEnabled(can_add)
+        self.power_button.setEnabled(can_add)
         self.edit_button.setEnabled(can_edit)
         self.delete_button.setEnabled(can_edit)
         self.revert_button.setEnabled(any(i in self.changes for i in selected))
@@ -515,35 +700,43 @@ class ResistanceTab(QFrame):
     def add(self) -> None:
         self._edit([])
 
+    def add_power(self, active_nets: tuple[str, ...], groups: dict[str, list[RefDesRecord]]) -> None:
+        self._edit([], PowerConnections(self, active_nets, groups))
+
     def edit_selected(self) -> None:
         if self.edit_button.isEnabled():
             self._edit(self.selected())
 
-    def _edit(self, selected: list[int]) -> None:
-        dialog = MeasurementDialog(self, selected)
+    def _edit(self, selected: list[int], power: PowerConnections | None = None) -> None:
+        dialog = MeasurementDialog(self, selected, power)
         dialog.exec()
         dialog.deleteLater()
 
     def apply(self, selected: list[int], fields: dict) -> None:
+        if not selected:
+            self.add_measurements([Measurement(**fields)])
+            return
         records = self.inventory.resistance.records
         proposed = self.changes.copy()
-        if selected:
-            for index in selected:
-                value = replace(self.value(index), **fields)
-                if index < len(records) and value == records[index].value:
-                    proposed.pop(index, None)
-                else:
-                    proposed[index] = value
-        else:
-            index = max(len(records), max(proposed, default=-1) + 1)
-            proposed[index] = Measurement(**fields)
+        for index in selected:
+            value = replace(self.value(index), **fields)
+            if index < len(records) and value == records[index].value:
+                proposed.pop(index, None)
+            else:
+                proposed[index] = value
         build_resistance_edits(self.path, self.inventory, proposed, validate_only=True)
         self.changes = proposed
-        if not selected:
-            with QSignalBlocker(self.search):
-                self.search.clear()
-            selected = [index]
         self._refresh(set(selected))
+
+    def add_measurements(self, rows: list[Measurement]) -> None:
+        start = max(len(self.inventory.resistance.records), max(self.changes, default=-1) + 1)
+        proposed = self.changes.copy()
+        proposed.update(enumerate(rows, start))
+        build_resistance_edits(self.path, self.inventory, proposed, validate_only=True)
+        self.changes = proposed
+        with QSignalBlocker(self.search):
+            self.search.clear()
+        self._refresh(set(range(start, start + len(rows))))
 
     def delete_selected(self) -> None:
         selected = self.selected()

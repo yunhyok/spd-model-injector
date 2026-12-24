@@ -7,6 +7,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -25,7 +26,7 @@ from spd_model_injector.core.spd import (
     write_spd_with_replacements,
 )
 from spd_model_injector.ui.main_window import MainWindow
-from spd_model_injector.ui.resistance import MeasurementDialog
+from spd_model_injector.ui.resistance import MeasurementDialog, PowerConnections
 from spd_model_injector.ui.workers import ScanWorker
 
 
@@ -60,6 +61,147 @@ def window(tmp_path):
     yield win
     _wait(win)
     win.close()
+
+
+def test_power_button_uses_staged_channels_and_component_assignments(window, tmp_path, monkeypatch):
+    source = tmp_path / "channels.spd"
+    source.write_bytes(
+        b".PartialCkt SRC ExtNode = 1 2\n.EndPartialCkt\n"
+        b".Connect VR1 OLD\n1 $Package.Node1::A\n2 $Package.Node2::B\n3 $Package.Node3::GND\n.EndC\n"
+        b".Connect VR2 SRC\n1 $Package.Node4::C\n2 $Package.Node5::D\n3 $Package.Node6::E\n.EndC\n"
+        b".Connect U1 CPU\n1 $Package.Node7::A\n2 $Package.Node8::B\n3 $Package.Node9::C\n"
+        b"4 $Package.Node10::D\n5 $Package.Node11::GND\n6 $Package.Node12::E\n.EndC\n"
+        b".NetList\nC Color = BLUE\nGND -> GroundNets\nA -> PowerNets\nB::Unselected\nD\nE::Unselected\n.EndNetList\n"
+    )
+    window.load_spd(source)
+    _wait(window)
+    tab = window.resistance_tab
+    window.apply_refdes_component_changes(["VR1"], "SRC")
+    window.set_channels_active(["A"], False)
+    window._queue_dc_settings(["B"], lambda _: 1.25)
+    window.move_channels_to_group(["C"], "PowerNets")
+    window.channel_filter.setText("no visible rows")
+    tab.search.setText("hidden")
+    tab.table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+    assert set(window._effective_power_nets()) == {"B", "C", "D"}
+
+    def fill(dialog):
+        panel = dialog.power
+        ok = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+        assert not ok.isEnabled() and not dialog.mode.isEnabled() and not dialog.terminals
+        assert panel.source.findText("OLD") == -1
+        panel.source.setCurrentText("SRC")
+        panel.destination.setCurrentText("CPU")
+        assert panel.preview.rowCount() == 3 and ok.text() == "Add 3"
+        panel.source_ref.setCurrentText("VR2")
+        assert ok.text() == "Add 2" and panel.preview.item(0, 3).text() == "Not connected"
+        panel.source_ref.setCurrentText("invalid")
+        assert not ok.isEnabled()
+        panel.source_ref.setCurrentIndex(0)
+        assert ok.text() == "Add 3"
+        dialog.spec.setText("0.003")
+        dialog.model.setCurrentText("Multiple to Lumped")
+        ok.click()
+        return dialog.result()
+
+    monkeypatch.setattr(MeasurementDialog, "exec", fill)
+    tab.power_button.click()
+    assert not tab.search.text() and set(tab.selected()) == {0, 1, 2}
+    assert len(tab.changes) == 3
+    output = tmp_path / "staged.spd"
+    window.export_spd(output)
+    _wait(window)
+    saved = scan_spd_inventory(output)
+    assert saved.resistance.active
+    assert {r.net_name for r in saved.net_records if r.selected and r.group == "PowerNets"} == {"B", "C", "D"}
+    assert saved.refdes_records[0].component_name == "SRC"
+    rows = [r.value for r in saved.resistance.records]
+    assert [(m.positive.refdes, m.positive.net, m.negative.refdes) for m in rows] == [
+        ("VR1", "B", "U1"), ("VR2", "C", "U1"), ("VR2", "D", "U1")
+    ]
+    assert all(m.positive.net == m.negative.net and m.max_resistance == "0.003" and m.model == 3 for m in rows)
+    tab.revert_selected()
+    assert not tab.changes and window.dc_settings
+
+
+def test_power_preview_handles_existing_pending_cancel_and_invalid_input(window, monkeypatch):
+    tab = window.resistance_tab
+    messages = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: messages.append(args[2]))
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: messages.append(args[2]))
+    window.set_channels_active(["VCC"], False)
+    tab.power_button.click()
+    assert "Channel List" in messages[-1] and not tab.changes
+    window.set_channels_active(["VCC"], True)
+    tab.search.setText("Loop")
+    panel = PowerConnections(tab, window._effective_power_nets(), window.refdes_by_component)
+    dialog = MeasurementDialog(tab, [], panel)
+    panel.source.setCurrentText("CPU")
+    panel.destination.setCurrentText("DIP")
+    ok = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+    assert not ok.isEnabled() and panel.preview.item(0, 3).text() == "Already measured"
+    panel.include_existing.click()
+    assert ok.isEnabled() and ok.text() == "Add 1"
+    dialog.spec.setText("-1")
+    ok.click()
+    assert not dialog.result() and not tab.changes and "DC-R Spec" in messages[-1]
+    assert tab.search.text() == "Loop"
+    dialog.spec.clear()
+    ok.click()
+    assert tab.selected() == [3] and tab.changes[3].positive.pins == ()
+    panel = PowerConnections(tab, window._effective_power_nets(), window.refdes_by_component)
+    dialog = MeasurementDialog(tab, [], panel)
+    panel.source.setCurrentText("CPU")
+    panel.destination.setCurrentText("DIP")
+    assert panel.channels[0].existing == {("U1", "U2")}
+    panel.include_existing.click()
+    dialog.reject()
+    assert list(tab.changes) == [3]
+
+
+def test_power_batch_is_atomic_when_later_connection_overlaps(window):
+    tab = window.resistance_tab
+    tab.apply([0], {"name": "Pending"})
+    before = tab.changes.copy()
+    rows = [Measurement("Good", Terminal("U2", "VCC"), Terminal("U1", "VCC")),
+            Measurement("Bad", Terminal("U1", "VCC"), Terminal("U1", "VCC"))]
+    with pytest.raises(ValueError, match="overlapping"):
+        tab.add_measurements(rows)
+    assert tab.changes == before and tab.selected() == [0]
+
+
+def test_power_enter_confirms_search_without_adding_and_large_preview_can_cancel(window, monkeypatch):
+    tab = window.resistance_tab
+    source, destination = tab.inventory.refdes_records
+    groups = {"SRC": [replace(source, refdes_name=f"A{i}") for i in range(100)],
+              "DST": [replace(destination, refdes_name=f"B{i}") for i in range(100)]}
+    panel = PowerConnections(tab, ("VCC",), groups)
+    dialog = MeasurementDialog(tab, [], panel)
+    dialog.show()
+    dialog.activateWindow()
+    QApplication.processEvents()
+    panel.source.setCurrentText("SRC")
+    panel.destination.lineEdit().setFocus()
+    QTest.keyClicks(panel.destination.lineEdit(), "DST")
+    QTest.keyClick(panel.destination.lineEdit(), Qt.Key.Key_Return)
+    QApplication.processEvents()
+    assert dialog.isVisible() and not tab.changes
+    assert panel.total == 10_000 and panel.preview.rowCount() == 1
+    messages = []
+
+    def cancel(*args):
+        messages.append(args[2])
+        return QMessageBox.StandardButton.Cancel
+
+    monkeypatch.setattr(QMessageBox, "question", cancel)
+    monkeypatch.setattr("spd_model_injector.ui.resistance.power_measurements",
+                        lambda *a, **kw: pytest.fail("must not generate a cancelled batch"))
+    dialog.accept()
+    assert "10,000 measurements" in messages[0] and "30,000 pin mappings" in messages[0]
+    assert not tab.changes and dialog.isVisible()
+    panel.source_ref.setCurrentText("A1")
+    assert panel.total == 100 and panel.confirm_size()
+    dialog.reject()
 
 
 def test_measurements_batch_filter_sort_delete_revert_and_clear(window):

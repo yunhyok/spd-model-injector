@@ -5,9 +5,10 @@ from __future__ import annotations
 import mmap
 import re
 from collections import Counter
-from collections.abc import Mapping
-from dataclasses import dataclass
-from functools import lru_cache
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from functools import lru_cache, partial
+from itertools import product
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -231,34 +232,122 @@ def terminal_nodes(path: Path, inventory: SpdInventory, terminal: Terminal) -> l
     return _TerminalLookup(path, inventory).resolve(terminal)
 
 
-def _pin_text(lookup: _TerminalLookup, value: Measurement) -> str:
+def measurement_name(positive: Terminal, negative: Terminal) -> str:
+    prefix = positive.refdes if positive.refdes == negative.refdes else f"{positive.refdes}_{negative.refdes}"
+    suffix = positive.net if positive.net == negative.net else f"{positive.net}_{negative.net}"
+    return f"RESI_{prefix}_{suffix}"
+
+
+def _current_measurements(section: ResistanceSection, changes: Mapping[int, Measurement | None]):
+    yield from (r.value for i, r in enumerate(section.records) if i not in changes)
+    yield from (m for m in changes.values() if m is not None)
+
+
+@dataclass
+class PowerChannel:
+    net: str
+    sources: dict[str, int] = field(default_factory=dict)
+    destinations: dict[str, int] = field(default_factory=dict)
+    existing: set[tuple[str, str]] = field(default_factory=set)
+
+    @property
+    def pair_count(self) -> int:
+        # Count without expanding a potentially large component pair in the preview.
+        return len(self.sources) * len(self.destinations) - len(self.sources.keys() & self.destinations.keys())
+
+    def pin_count(self, include_existing: bool) -> int:
+        count = sum(self.sources.values()) * len(self.destinations) + sum(self.destinations.values()) * len(self.sources)
+        for name in self.sources.keys() & self.destinations.keys():
+            count -= self.sources[name] + self.destinations[name]
+        if not include_existing:
+            count -= sum(self.sources[a] + self.destinations[b] for a, b in self.existing)
+        return count
+
+
+def plan_power_channels(
+    path: Path, inventory: SpdInventory, changes: Mapping[int, Measurement | None],
+    active_nets: Iterable[str], sources: Iterable[RefDesRecord], destinations: Iterable[RefDesRecord],
+) -> list[PowerChannel]:
+    """Match only physical RefDes on the same active NET, with all of its pins."""
+    channels = {net: PowerChannel(net) for net in active_nets}
+    for records, source in ((sources, True), (destinations, False)):
+        for record in records:
+            for net, count in record.net_node_counts:
+                if net in channels and count:
+                    side = channels[net].sources if source else channels[net].destinations
+                    side[record.refdes_name] = count
+
+    lookup = _TerminalLookup(path, inventory)
+
+    def all_pins(terminal: Terminal) -> bool:
+        if not terminal.pins:
+            return True
+        return sorted(terminal.pins) == [node.pin for node in lookup.resolve(terminal)]
+
+    for value in _current_measurements(inventory.resistance, changes):
+        a, b = value.positive, value.negative
+        if value.mode != "Partial" or not a or not b or a.net != b.net or a.refdes == b.refdes:
+            continue
+        channel = channels.get(a.net)
+        if channel and a.refdes in channel.sources and b.refdes in channel.destinations:
+            pair = (a.refdes, b.refdes)
+            if pair not in channel.existing and all_pins(a) and all_pins(b):
+                channel.existing.add(pair)
+    return list(channels.values())
+
+
+def power_measurements(
+    channels: Iterable[PowerChannel], section: ResistanceSection, changes: Mapping[int, Measurement | None],
+    *, include_existing: bool = False, **settings,
+) -> list[Measurement]:
+    # Reserve original names too, so reverting a deletion or rename remains safe.
+    used = {r.value.name.casefold() for r in section.records}
+    used.update(m.name.casefold() for m in changes.values() if m)
+    added = []
+    for channel in channels:
+        sources = (Terminal(name, channel.net) for name in channel.sources)
+        destinations = (Terminal(name, channel.net) for name in channel.destinations)
+        for positive, negative in product(sources, destinations):
+            if positive == negative or (not include_existing and (positive.refdes, negative.refdes) in channel.existing):
+                continue
+            name = base = measurement_name(positive, negative)
+            number = 1
+            while name.casefold() in used:
+                number += 1
+                name = f"{base}_{number}"
+            used.add(name.casefold())
+            added.append(Measurement(name, positive, negative, **settings))
+    return added
+
+
+def _pin_mapping(
+    lookup: _TerminalLookup, side: str, terminal: Terminal | None,
+) -> tuple[set[str], str]:
     from spd_model_injector.core.spd import _package_node_base
 
-    lines = []
+    if terminal is None or not terminal.net:
+        raise ValueError(f"Select the {side} RefDes and NET.")
+    nodes = lookup.resolve(terminal)
+    wanted = set(terminal.pins)
+    selected = [n for n in nodes if n.pin in wanted] if wanted else nodes
+    found = {n.pin for n in selected}
+    if (not selected or len(found) != len(selected) or len(wanted) != len(terminal.pins)
+            or (wanted and wanted != found)):
+        raise ValueError(f"Missing or duplicate pins on {terminal.refdes} / {terminal.net}.")
     used = set()
-    for side, terminal in (("Positive", value.positive), ("Negative", value.negative)):
-        if terminal is None or not terminal.net:
-            raise ValueError(f"Select the {side} RefDes and NET.")
-        nodes = lookup.resolve(terminal)
-        wanted = set(terminal.pins)
-        selected = [n for n in nodes if n.pin in wanted] if wanted else nodes
-        found = {n.pin for n in selected}
-        if (not selected or len(found) != len(selected) or len(wanted) != len(terminal.pins)
-                or (wanted and wanted != found)):
-            raise ValueError(f"Missing or duplicate pins on {terminal.refdes} / {terminal.net}.")
-        lines.append(f'.Pin Name = "{side} Pin"\n')
-        for node in selected:
-            base = _package_node_base(node.token)
-            if base in used:
-                raise ValueError(f"Repeated node or overlapping terminals: {node.token}.")
-            used.add(base)
-            token = node.token[len("$Package."):]
-            if any(not t.isprintable() or '"' in t or "=" in t for t in (terminal.refdes, node.pin, token)):
-                raise ValueError("Unsupported characters in a resistance pin mapping.")
-            lines.append(f".Map CircuitName = {terminal.refdes} CircuitPinName = {node.pin}\n"
-                         f".Node Name = {token}\n.EndMap\n")
-        lines.append(".EndPin\n")
-    return "".join(lines)
+    lines = [f'.Pin Name = "{side} Pin"\n']
+    for node in selected:
+        base = _package_node_base(node.token)
+        if base in used:
+            raise ValueError(f"Repeated node or overlapping terminals: {node.token}.")
+        used.add(base)
+        token = node.token[len("$Package."):]
+        if any(not t.isprintable() or '"' in t or "=" in t for t in (terminal.refdes, node.pin, token)):
+            raise ValueError("Unsupported characters in a resistance pin mapping.")
+        lines.append(f".Map CircuitName = {terminal.refdes} CircuitPinName = {node.pin}\n"
+                     f".Node Name = {token}\n.EndMap\n")
+    lines.append(".EndPin\n")
+    return used, "".join(lines)
 
 
 def build_resistance_edits(
@@ -270,10 +359,9 @@ def build_resistance_edits(
     if section.error or section.insertion is None:
         raise ValueError(section.error or "No safe location for PowerDC measurements in this SPD.")
     records = section.records
-    names = Counter(record.value.name.casefold() for i, record in enumerate(records) if i not in changes)
-    names.update(value.name.casefold() for value in changes.values() if value is not None)
+    names = Counter(m.name.casefold() for m in _current_measurements(section, changes))
     edits, additions = [], []
-    lookup = None
+    mapping = None
     for index, value in sorted(changes.items()):
         if type(index) is not int or index < 0:
             raise ValueError("Invalid resistance row.")
@@ -292,9 +380,15 @@ def build_resistance_edits(
         if not old or (value.positive, value.negative) != (old.positive, old.negative):
             if old and (old.positive is None or old.negative is None):
                 raise ValueError("Custom pin mappings cannot be rebuilt. Edit the measurement settings only.")
-            if lookup is None:
-                lookup = _TerminalLookup(path, inventory)
-            pins = _pin_text(lookup, value)
+            if mapping is None:
+                # Reuse each side of a many-to-many PWR connection within this operation only.
+                mapping = lru_cache(maxsize=512)(partial(_pin_mapping, _TerminalLookup(path, inventory)))
+            source_nodes, positive = mapping("Positive", value.positive)
+            target_nodes, negative = mapping("Negative", value.negative)
+            if not source_nodes.isdisjoint(target_nodes):
+                raise ValueError(f"Repeated node or overlapping terminals: {value.name}.")
+            if not validate_only:
+                pins = positive + negative
         if validate_only:
             continue
         props = _properties(value)

@@ -8,6 +8,8 @@ from spd_model_injector.core.resistance import (
     Measurement,
     Terminal,
     build_resistance_edits,
+    plan_power_channels,
+    power_measurements,
 )
 from spd_model_injector.core.spd import (
     DcSetting,
@@ -59,6 +61,77 @@ NEW = Measurement("R3", Terminal("U1", "+3_3V"), Terminal("U1", "GND"),
 def _write(path: Path, text: str) -> Path:
     path.write_bytes(text.replace("\n", "\r\n").encode())
     return path
+
+
+def test_power_connections_match_on_net_before_pairing_and_use_all_pins(tmp_path, monkeypatch):
+    source = _write(tmp_path / "in.spd", PARTS +
+                    ".Connect U3 FPGA\n1 $Package.Node31::B\n2 $Package.Node32::+3_3V\n.EndC\n"
+                    ".Connect U4 LOAD\n1 $Package.Node41::B\n2 $Package.Node42::C\n.EndC\n" +
+                    NETS.replace("GND ->", "B\nC\nD\nGND ->"))
+    inv = scan_spd_inventory(source)
+    groups = inv.refdes_by_component
+    channels = plan_power_channels(source, inv, {}, inv.power_nets, groups["FPGA"], groups["LOAD"])
+    assert [(c.net, c.pair_count) for c in channels] == [("+3_3V", 2), ("B", 1), ("C", 0), ("D", 0)]
+    assert channels[0].sources == {"U1": 2, "U3": 1}
+    assert channels[0].pin_count(False) == 5
+    rows = power_measurements(channels, inv.resistance, {}, model=3, max_resistance="0.005")
+    assert [(m.positive.refdes, m.negative.refdes, m.positive.net) for m in rows] == [
+        ("U1", "U2", "+3_3V"), ("U3", "U2", "+3_3V"), ("U3", "U4", "B")
+    ]
+    assert all(m.positive.net == m.negative.net and m.mode == "Partial" for m in rows)
+    reads = []
+    read = spd.read_connect_nodes
+
+    def counted(path, record):
+        reads.append(record.refdes_name)
+        return read(path, record)
+
+    monkeypatch.setattr(spd, "read_connect_nodes", counted)
+    output = tmp_path / "out.spd"
+    write_spd_with_replacements(source, output, [], {}, inventory=inv, resistance_changes=dict(enumerate(rows)))
+    assert sorted(reads) == ["U1", "U2", "U3", "U4"]
+    saved = scan_spd_inventory(output)
+    assert saved.resistance.records[0].value.positive.pins == ("A1", "A2")
+    assert all(r.value.model == 3 and r.value.max_resistance == "0.005" for r in saved.resistance.records)
+    again = plan_power_channels(output, saved, {}, saved.power_nets,
+                                saved.refdes_by_component["FPGA"], saved.refdes_by_component["LOAD"])
+    assert power_measurements(again, saved.resistance, {}) == []
+    assert again[0].pin_count(False) == 0 and again[0].pin_count(True) == 5
+
+
+def test_power_connections_match_effective_rows_direction_and_pin_scope(tmp_path):
+    source = _write(tmp_path / "in.spd", BOARD)
+    inv = scan_spd_inventory(source)
+    a, b = inv.refdes_records
+
+    def plan(changes, left=a, right=b):
+        return plan_power_channels(source, inv, changes, inv.power_nets, [left], [right])
+
+    assert plan({}, a, a)[0].pair_count == 0
+    assert plan({}, a, a)[0].pin_count(True) == 0
+    # The saved Partial uses only A1. The Loop uses a different measurement type.
+    added, = power_measurements(plan({}), inv.resistance, {})
+    assert added.name == "RESI_U1_U2_+3_3V"
+    changes = {2: added}
+    assert power_measurements(plan(changes), inv.resistance, changes) == []
+    assert plan(changes, b, a)[0].existing == set()
+    assert plan({2: replace(added, negative=Terminal("U2", "GND"))})[0].existing == set()
+    assert plan({2: replace(added, positive=Terminal("U1", "+3_3V", ("A1", "bad")))})[0].existing == set()
+    extra, = power_measurements(plan(changes), inv.resistance, changes, include_existing=True)
+    assert extra.name == added.name + "_2"
+    changes = {0: added, 1: None}
+    assert plan(changes)[0].existing == {("U1", "U2")}
+    assert not plan({0: None})[0].existing
+
+
+def test_power_names_reserve_deleted_and_staged_names_case_insensitively(tmp_path):
+    source = _write(tmp_path / "in.spd", BOARD.replace('"R1"', '"resi_u1_u2_+3_3v"'))
+    inv = scan_spd_inventory(source)
+    changes = {0: None, 2: replace(NEW, name="RESI_U1_U2_+3_3V_2")}
+    channels = plan_power_channels(source, inv, changes, inv.power_nets, inv.refdes_records[:1], inv.refdes_records[1:])
+    added, = power_measurements(channels, inv.resistance, changes)
+    assert added.name == "RESI_U1_U2_+3_3V_3"
+    assert build_resistance_edits(source, inv, {2: changes[2], 3: added}, validate_only=True) == []
 
 
 def test_edit_and_delete_by_index_then_add_and_reload(tmp_path):
