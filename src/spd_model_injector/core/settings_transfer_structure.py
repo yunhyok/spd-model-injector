@@ -6,6 +6,8 @@ import ntpath
 from pathlib import Path
 import re
 
+from spd_model_injector.core import spd
+
 
 _LAYER = re.compile(r"(?:Signal|Plane|Medium)\$\S+", re.IGNORECASE)
 _FIELD = re.compile(r'([\w.]+)\s*=\s*("[^"]*"|\S+)')
@@ -14,10 +16,48 @@ _TARGET_LAYER_FIELDS = {"shape", "color", "doglegholethreshold", "thermalholethr
                         "smallholethreshold", "viaholethreshold"}
 _UNSELECTED = re.compile(r"::Unselected(?=::|\|\||$)", re.IGNORECASE)
 _Edit = tuple[int, int, str]
+_MARKERS = re.compile(
+    rb"[ \t]*(\.(?:End)?(?:PartialCkt|NetList|Material)|\.MaterialFileName|"
+    rb"\* (?:Layer|Stackup|Zone|ConformalLayer|SurfaceRoughness|Material) description lines)(?=[ \t\r\n]|$)",
+    re.IGNORECASE,
+)
+
+
+class _Sections:
+    def __init__(self, data: mmap.mmap, role: str, progress_callback: spd.ProgressCallback | None):
+        self.data = data
+
+        def report(_, current, total):
+            if progress_callback:
+                progress_callback(f"Locating {role} SPD settings", current, total)
+
+        report("", 0, len(data))
+        self.offsets, _ = spd._section_offsets(data, report, pattern=_MARKERS)
+
+    def offset(self, marker: bytes, suffix: bytes = b"\r\n") -> int | None:
+        # Validate only requested categories, including duplicates and noncanonical spelling.
+        matches = self.offsets.get(marker.lower())
+        if not matches:
+            return None
+        start = matches[0]
+        end = start + len(marker)
+        if (len(matches) != 1 or self.data[start:end] != marker
+                or end < len(self.data) and self.data[end] not in suffix):
+            raise ValueError(f"Malformed or multiple SPD sections: {marker.decode('ascii')}.")
+        return start
+
+    def bounded(self, first: bytes, last: bytes, *, optional: bool = False) -> tuple[int, int] | None:
+        start, end = self.offset(first), self.offset(last)
+        if optional and start is None and end is None:
+            return None
+        if start is None or end is None or _after_line(self.data, start) > end:
+            raise ValueError(f"Missing or malformed SPD section: {first.decode('ascii')}.")
+        return _after_line(self.data, start), end
 
 
 def build_structure_edits(
     source: Path, target: Path, *, copy_stackup: bool, copy_activation: bool,
+    progress_callback: spd.ProgressCallback | None = None,
 ) -> tuple[list[_Edit], list[str]]:
     """Validate selected settings and plan bounded target edits."""
     if not (copy_stackup or copy_activation):
@@ -27,7 +67,12 @@ def build_structure_edits(
     with source.open("rb") as src, target.open("rb") as dst:
         if not source.stat().st_size or not target.stat().st_size:
             raise ValueError("The source and target must both be nonempty SPD files.")
-        with mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as donor, mmap.mmap(dst.fileno(), 0, access=mmap.ACCESS_READ) as board:
+        with (mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as src_data,
+              mmap.mmap(dst.fileno(), 0, access=mmap.ACCESS_READ) as dst_data):
+            donor = _Sections(src_data, "source", progress_callback)
+            board = _Sections(dst_data, "target", progress_callback)
+            if progress_callback:
+                progress_callback("Validating selected stackup and NET activation settings", 0, 0)
             if copy_stackup:
                 stackup, count = _stackup_edits(donor, board)
                 edits.extend(stackup)
@@ -39,10 +84,10 @@ def build_structure_edits(
     return sorted(edits), summary
 
 
-def _stackup_edits(donor: mmap.mmap, board: mmap.mmap) -> tuple[list[_Edit], int]:
+def _stackup_edits(donor: _Sections, board: _Sections) -> tuple[list[_Edit], int]:
     target_range = _layer_range(board)
-    target_body = _read(board, *target_range)
-    source_rows = _layer_rows(_read(donor, *_layer_range(donor)))
+    target_body = _read(board.data, *target_range)
+    source_rows = _layer_rows(_read(donor.data, *_layer_range(donor)))
     target_rows = _layer_rows(target_body)
     source_names = _layer_names(source_rows)
     target_names = _layer_names(target_rows)
@@ -62,7 +107,7 @@ def _stackup_edits(donor: mmap.mmap, board: mmap.mmap) -> tuple[list[_Edit], int
     return edits, len(target_names)
 
 
-def _activation_edits(donor: mmap.mmap, board: mmap.mmap) -> tuple[list[_Edit], int]:
+def _activation_edits(donor: _Sections, board: _Sections) -> tuple[list[_Edit], int]:
     source_nets = _nets(donor)
     target_nets = _nets(board)
     if len(source_nets) != len(target_nets):
@@ -81,22 +126,6 @@ def _activation_edits(donor: mmap.mmap, board: mmap.mmap) -> tuple[list[_Edit], 
     return edits, len(target_nets)
 
 
-def _markers(data: mmap.mmap, marker: bytes, suffix: bytes = b"\r\n") -> int | None:
-    """Find one exact, unindented section marker without decoding board geometry."""
-    after = len(marker)
-    found = 0 if data[:after] == marker and (after == len(data) or data[after] in suffix) else None
-    cursor = 0
-    while (index := data.find(b"\n" + marker, cursor)) >= 0:
-        index += 1
-        cursor = index + len(marker)
-        if cursor < len(data) and data[cursor] not in suffix:
-            continue
-        if found is not None:
-            raise ValueError(f"Duplicate SPD marker: {marker.decode('ascii')}.")
-        found = index
-    return found
-
-
 def _after_line(data: mmap.mmap, offset: int) -> int:
     end = data.find(b"\n", offset)
     return len(data) if end < 0 else end + 1
@@ -109,21 +138,9 @@ def _read(data: mmap.mmap, start: int, end: int) -> str:
         raise ValueError("An SPD settings section contains unsupported text encoding.") from exc
 
 
-def _bounded(data: mmap.mmap, first: bytes, last: bytes, *, optional: bool = False) -> tuple[int, int] | None:
-    start, end = _markers(data, first), _markers(data, last)
-    markers = [match.start() for match in re.finditer(
-        rb"(?im)^[ \t]*(?:" + re.escape(first) + b"|" + re.escape(last) + rb")(?=[ \t\r\n]|$)", data)]
-    if markers != [offset for offset in (start, end) if offset is not None]:
-        raise ValueError(f"Malformed or multiple SPD sections: {first.decode('ascii')}.")
-    if optional and start is None and end is None:
-        return None
-    if start is None or end is None or _after_line(data, start) > end:
-        raise ValueError(f"Missing or malformed SPD section: {first.decode('ascii')}.")
-    return _after_line(data, start), end
-
-
-def _description_body(data: mmap.mmap, label: str) -> str:
-    start = _markers(data, f"* {label} description lines".encode("ascii"))
+def _description_body(sections: _Sections, label: str) -> str:
+    data = sections.data
+    start = sections.offset(f"* {label} description lines".encode("ascii"))
     if start is None:
         return ""
     start = _after_line(data, start)
@@ -134,8 +151,9 @@ def _description_body(data: mmap.mmap, label: str) -> str:
     return _read(data, start, end)
 
 
-def _layer_range(data: mmap.mmap) -> tuple[int, int]:
-    start = _markers(data, b"* Layer description lines")
+def _layer_range(sections: _Sections) -> tuple[int, int]:
+    data = sections.data
+    start = sections.offset(b"* Layer description lines")
     if start is None:
         raise ValueError("Missing SPD Layer description section.")
     start = _after_line(data, start)
@@ -250,8 +268,9 @@ def _format_layer(name, fields) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _material_models(data: mmap.mmap) -> tuple[int | None, dict[tuple[str, str], list[_Edit]]]:
-    section = _bounded(data, b".Material", b".EndMaterial", optional=True)
+def _material_models(sections: _Sections) -> tuple[int | None, dict[tuple[str, str], list[_Edit]]]:
+    data = sections.data
+    section = sections.bounded(b".Material", b".EndMaterial", optional=True)
     if section is None:
         return None, {}
     start, end = section
@@ -286,8 +305,9 @@ def _material_models(data: mmap.mmap) -> tuple[int | None, dict[tuple[str, str],
     return end, models
 
 
-def _external_material(data: mmap.mmap) -> str | None:
-    offset = _markers(data, b".MaterialFileName", b" \t\r\n")
+def _external_material(sections: _Sections) -> str | None:
+    data = sections.data
+    offset = sections.offset(b".MaterialFileName", b" \t\r\n")
     if offset is None:
         return None
     match = re.fullmatch(r'\.MaterialFileName\s+"([^"]+)"', _read(data, offset, _after_line(data, offset)).strip())
@@ -297,7 +317,7 @@ def _external_material(data: mmap.mmap) -> str | None:
     return ntpath.normcase(ntpath.normpath(path)) if ntpath.splitdrive(path)[0] and ntpath.isabs(path) else None
 
 
-def _material_edits(source: mmap.mmap, target: mmap.mmap, required: set[tuple[str, str]]) -> list[_Edit]:
+def _material_edits(source: _Sections, target: _Sections, required: set[tuple[str, str]]) -> list[_Edit]:
     _, donor = _material_models(source)
     insertion, board = _material_models(target)
     external = required - donor.keys()
@@ -320,10 +340,10 @@ def _material_edits(source: mmap.mmap, target: mmap.mmap, required: set[tuple[st
     if additions:
         addition = "".join(additions)
         if insertion is None:
-            marker = _markers(target, b"* Material description lines")
+            marker = target.offset(b"* Material description lines")
             if marker is None:
                 raise ValueError("No safe Material section location in target SPD.")
-            insertion = _after_line(target, marker)
+            insertion = _after_line(target.data, marker)
             addition = f".Material\n{addition}.EndMaterial\n"
         edits.append((insertion, insertion, addition))
     return edits
@@ -349,8 +369,9 @@ class _Net:
         return self.start, self.end, self.raw[:self.token_start] + token + self.raw[self.token_end:]
 
 
-def _nets(data: mmap.mmap) -> dict[str, _Net]:
-    section = _bounded(data, b".NetList", b".EndNetList")
+def _nets(sections: _Sections) -> dict[str, _Net]:
+    data = sections.data
+    section = sections.bounded(b".NetList", b".EndNetList")
     assert section is not None
     cursor, end = section
     group, seen_default = "", False
@@ -379,10 +400,12 @@ def _nets(data: mmap.mmap) -> dict[str, _Net]:
             if arrow[1] != net_token:
                 raise ValueError(f"Malformed NET group on {name}.")
             group = re.split(r"::|\|\|", arrow[2], maxsplit=1)[0]
-            if not group or len(_UNSELECTED.findall(arrow[1] + " " + arrow[2])) > 1:
+            if not group or len(_UNSELECTED.findall(arrow[1])) + len(_UNSELECTED.findall(arrow[2])) > 1:
                 raise ValueError(f"Malformed NET group or activation flags on {name}.")
         elif line[first.end():].lstrip().startswith("->") or "->" in net_token:
             raise ValueError(f"Malformed NET group on {name}.")
+        elif not group and name.lower() in {"powernets", "groundnets"}:
+            continue  # Standalone group color declarations precede the first grouped NET.
         token, index = (arrow, 2) if arrow and not _UNSELECTED.search(net_token) else (first, 1)
         flags = _UNSELECTED.findall(token[index])
         if len(flags) > 1:

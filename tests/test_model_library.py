@@ -75,6 +75,12 @@ def test_search_does_not_expand_untrusted_exponents(tmp_path: Path) -> None:
     assert library.search_entries([entry], "7F") == []
 
 
+def test_capacitance_search_handles_long_padded_columns():
+    padding = " " * 16_384
+    text = f"10{padding}volts 100{padding}n f"
+    assert library._capacitance_tokens(text) == f"10{padding}volts {{cap:0.0000001}}"
+
+
 @pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "cp949", "cp1252"])
 def test_supported_encodings(tmp_path: Path, encoding: str) -> None:
     description = "용량 100nF" if encoding == "cp949" else "100nF ±10%"

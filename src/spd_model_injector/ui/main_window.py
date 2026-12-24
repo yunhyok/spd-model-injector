@@ -10,7 +10,10 @@ from pathlib import Path
 import re
 
 from openpyxl import load_workbook
-from PySide6.QtCore import QItemSelectionModel, QPersistentModelIndex, Qt, QThread, Signal
+from PySide6.QtCore import (
+    QItemSelection, QItemSelectionModel, QPersistentModelIndex, QSignalBlocker,
+    Qt, QThread, QTimer, Signal, Slot,
+)
 from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QIcon, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -79,6 +82,22 @@ def app_icon() -> QIcon:
     here = Path(__file__).resolve().parent
     icon = QIcon(str(here / "app.ico"))
     return icon if not icon.isNull() else QIcon(str(here / "app.png"))
+
+
+def _select_table_rows(table: QTableWidget, rows: list[int], flag: QItemSelectionModel.SelectionFlag) -> None:
+    if not rows:
+        return
+    # Merge adjacent rows so a Select All refresh only updates the selection once.
+    model = table.model()
+    selection = QItemSelection()
+    first = rows[0]
+    for i, row in enumerate(rows):
+        if i + 1 == len(rows) or rows[i + 1] != row + 1:
+            selection.select(model.index(first, 0), model.index(row, table.columnCount() - 1))
+            if i + 1 < len(rows):
+                first = rows[i + 1]
+    with QSignalBlocker(table):
+        table.selectionModel().select(selection, flag)
 
 
 class DropModelEditor(QPlainTextEdit):
@@ -229,6 +248,8 @@ class MainWindow(QMainWindow):
         self.blocks: list[PartialCktBlock] = []
         self.refdes_records: list[RefDesRecord] = []
         self.refdes_by_component: dict[str, list[RefDesRecord]] = {}
+        self._refdes_map_source: list[RefDesRecord] | None = None
+        self._refdes_map_cache: dict[str, RefDesRecord] = {}
         self.refdes_component_changes: dict[str, str] = {}
         self.refdes_activation_status_changes: dict[str, str] = {}
         self.refdes_component_undo_stack: list[RefDesComponentChangeBatch] = []
@@ -236,6 +257,7 @@ class MainWindow(QMainWindow):
         self.component_renames: dict[str, str] = {}
         self.component_clones: dict[str, str] = {}
         self.pending_port_requests: list[PortRequest] = []
+        self._port_candidate_reference: str | None = None
         self.port_deletions: set[str] = set()
         self.port_enabled_changes: dict[str, bool] = {}
         self.dc_settings: dict[str, DcSetting] = {}
@@ -251,6 +273,7 @@ class MainWindow(QMainWindow):
         self._net_record_map_cache: dict[str, NetRecord] = {}
         self._updating_port_management_table = False
         self._loading_editor = False
+        self._editor_block: PartialCktBlock | None = None
         self._batch_edit_pending = False
         self._busy = False
         self._scan_thread: QThread | None = None
@@ -966,7 +989,6 @@ class MainWindow(QMainWindow):
     def _port_selection_changed(self) -> None:
         self._apply_power_net_filter(self.power_net_filter.text())
         self._populate_port_refdes_table()
-        self._update_generate_port_state()
 
     def _apply_power_net_filter(self, text: str) -> None:
         needle = text.strip().casefold()
@@ -987,41 +1009,51 @@ class MainWindow(QMainWindow):
         ]
 
     def _auto_reference_net(self) -> str | None:
-        return "DGND" if "DGND" in self._effective_active_net_names() else None
+        if not self.inventory.net_records:
+            return "DGND" if "DGND" in self.inventory.net_names else None
+        return "DGND" if self._effective_channel_group("DGND") and self._effective_channel_active("DGND") else None
 
     def _populate_port_refdes_table(self) -> None:
-        self.port_refdes_table.clear()
+        with QSignalBlocker(self.port_refdes_table):
+            # Release expanded and selected indexes before Qt removes thousands of parents.
+            self.port_refdes_table.reset()
+            self.port_refdes_table.clear()
         self.port_refdes_table.setHeaderLabels(["Component / RefDes", "Target Channels (Pins)", "Reference Pins"])
         self.port_candidate_label.setText("2. Eligible component instances (matching pins are merged): 0")
         targets = self._selected_power_nets()
-        reference = self._auto_reference_net() or ""
-        if not targets or any(target == reference for target in targets):
-            self._update_port_readiness()
+        reference = self._auto_reference_net()
+        self._port_candidate_reference = reference
+        if not targets or reference in targets:
+            self._update_generate_port_state()
             return
-        records = sorted(self.effective_refdes_records(), key=lambda record: record.refdes_name)
-        records = [
-            record for record in records
-            if any(target in record.unique_net_names for target in targets)
-            and (not reference or reference in record.unique_net_names)
-        ]
+        target_set = set(targets)
+        records = sorted(
+            (record for record in self.effective_refdes_records()
+             if not target_set.isdisjoint(record.unique_net_names)
+             and (not reference or reference in record.unique_net_names)),
+            key=lambda record: record.refdes_name,
+        )
         groups: dict[str, list[RefDesRecord]] = {}
         for record in records:
             groups.setdefault(record.component_name, []).append(record)
         for component, children in sorted(groups.items()):
             parent = QTreeWidgetItem([component, "", ""])
             parent.setFlags(parent.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-            self.port_refdes_table.addTopLevelItem(parent)
             for record in children:
                 item = QTreeWidgetItem(parent)
                 item.setText(0, record.refdes_name)
                 item.setData(0, Qt.ItemDataRole.UserRole, record.refdes_name)
+                counts = dict(record.net_node_counts)
+                matching = target_set.intersection(record.unique_net_names)
                 item.setText(1, ", ".join(
-                    f"{target} ({record.node_count_for_net(target)})" for target in targets if target in record.unique_net_names
+                    f"{target} ({counts.get(target, 0)})" for target in targets if target in matching
                 ))
-                item.setText(2, str(record.node_count_for_net(reference)) if reference else "—")
-            parent.setExpanded(False)
+                item.setText(2, str(counts.get(reference, 0)) if reference else "—")
+            self.port_refdes_table.addTopLevelItem(parent)
         self.port_candidate_label.setText(f"2. Eligible component instances (matching pins are merged): {len(records)}")
-        self._apply_port_refdes_filter(self.port_refdes_filter.text())
+        if self.port_refdes_filter.text():
+            self._apply_port_refdes_filter(self.port_refdes_filter.text())
+        self._update_generate_port_state()
 
     def _selected_port_refdes_names(self) -> list[str]:
         names: list[str] = []
@@ -1046,7 +1078,7 @@ class MainWindow(QMainWindow):
     def _populate_port_management_table(self) -> None:
         self._updating_port_management_table = True
         self.port_management_table.setRowCount(0)
-        refdes = {record.refdes_name: record for record in self.effective_refdes_records()}
+        refdes = self._refdes_record_map()
         rows: list[tuple[tuple[str, object], bool, list[str]]] = []
         for record in self.inventory.port_records:
             deleted = record.name in self.port_deletions
@@ -1139,23 +1171,23 @@ class MainWindow(QMainWindow):
     def _has_port_changes(self) -> bool:
         return bool(self.pending_port_requests or self.port_deletions or self.port_enabled_changes)
 
-    def _update_port_readiness(self) -> None:
+    def _update_port_readiness(self, targets: list[str], reference: str | None, has_selection: bool) -> None:
         if self.spd_path is None:
             message = "Load an SPD file to check Port generation readiness."
         elif self._busy:
             message = "Busy: wait for the current scan/export to finish."
         elif self.inventory.port_insertion_offset is None:
             message = "Port generation unavailable: SPD has no safe .Port/.EndPort section."
-        elif not self._selected_power_nets():
+        elif not targets:
             message = "Select one or more Target Power NET channels."
-        elif self._auto_reference_net() is None:
+        elif reference is None:
             message = "No DGND found; Generate will ask for a reference NET."
-        elif any(target == self._auto_reference_net() for target in self._selected_power_nets()):
+        elif reference in targets:
             message = "Target and Reference NET must be different."
-        elif self._port_candidate_count() == 0:
+        elif (count := self._port_candidate_count()) == 0:
             message = "No component instance has Package.Node pins on both selected NETs."
-        elif not self._selected_port_refdes_names():
-            message = f"{self._port_candidate_count()} eligible candidates; select one or more component instances."
+        elif not has_selection:
+            message = f"{count} eligible candidates; select one or more component instances."
         else:
             message = "Ready to queue PowerSI Ports."
             if self.inventory.port_section_start_offset is None:
@@ -1168,7 +1200,6 @@ class MainWindow(QMainWindow):
         if count:
             self._append_status(f"Cleared {count} pending Port request(s).")
         self._populate_port_management_table()
-        self._update_port_readiness()
         self._update_generate_port_state()
 
     # ---- Channel List (Activation / Group / Differential) ---------------------
@@ -1247,9 +1278,6 @@ class MainWindow(QMainWindow):
     def _sync_net_dependent_views(self) -> None:
         if not self.inventory.net_records:
             return
-        effective_power_all = {record.net_name for record in self._effective_power_net_records()}
-        for name in [net for net in self.dc_settings if net not in effective_power_all]:
-            del self.dc_settings[name]
         self.resistance_tab.set_inactive_nets({
             r.net_name for r in self.inventory.net_records if not self._effective_channel_active(r.net_name)
         })
@@ -1281,9 +1309,10 @@ class MainWindow(QMainWindow):
             self.dc_ground_combo.setCurrentText(default)
         self.dc_ground_combo.blockSignals(False)
         self._populate_dc_table()
-        self._populate_port_refdes_table()
-        self._update_port_readiness()
-        self._update_generate_port_state()
+        if checked.issubset(power_nets) and self._port_candidate_reference == self._auto_reference_net():
+            self._update_generate_port_state()
+        else:
+            self._populate_port_refdes_table()
 
     def _style_channel_item(self, item: QTreeWidgetItem, modified: bool) -> None:
         font = item.font(0)
@@ -1318,6 +1347,7 @@ class MainWindow(QMainWindow):
         self._updating_channel_tree = True
         self.channel_tree.setUpdatesEnabled(False)
         try:
+            self.channel_tree.reset()
             self.channel_tree.clear()
             self._channel_net_items.clear()
             self._channel_diff_items.clear()
@@ -1626,13 +1656,20 @@ class MainWindow(QMainWindow):
         counts = Counter(record.net_name for record in self.inventory.net_records)
         return sorted({name for name in net_names if counts[name] > 1})
 
+    def _pending_net_conflict(self, removed: set[str]) -> bool:
+        if any(s.net_name in removed or s.ground_net in removed for s in self.dc_settings.values()):
+            QMessageBox.warning(self, "Channel Change", "Revert pending DC settings using these NETs first.")
+            return True
+        if any(p.target_net in removed or p.reference_net in removed for p in self.pending_port_requests):
+            QMessageBox.warning(self, "Channel Change", "Remove pending Ports using these NETs first.")
+            return True
+        return False
+
     def set_channels_active(self, net_names: list[str], active: bool) -> None:
         if self._busy or not net_names:
             return
-        if not active and any(name in self.dc_settings for name in net_names):
+        if not active and self._pending_net_conflict(set(net_names)):
             self._populate_channel_tree(preserve_expansion=True)
-            QMessageBox.warning(self, "Channel Activation",
-                                "Revert pending DC settings on these NETs before deactivating them.")
             return
         duplicates = self._duplicate_net_names(net_names)
         if duplicates:
@@ -1669,6 +1706,10 @@ class MainWindow(QMainWindow):
 
     def move_channels_to_group(self, net_names: list[str], target_group: str) -> None:
         if self._busy or target_group not in {"", "PowerNets"}:
+            return
+        if not target_group and self._pending_net_conflict(
+            {name for name in net_names if self._effective_channel_group(name).lower() == "powernets"}
+        ):
             return
         if self.inventory.diff_error:
             QMessageBox.warning(self, "Channel Group", self.inventory.diff_error)
@@ -1750,6 +1791,11 @@ class MainWindow(QMainWindow):
 
     def revert_channel_changes(self) -> None:
         if self._busy or not self._has_channel_changes():
+            return
+        if self._pending_net_conflict({
+            record.net_name for record in self.inventory.net_records
+            if not record.group or (not record.selected and record.net_name not in self.dc_settings)
+        }):
             return
         self.channel_activation_changes.clear()
         self.channel_group_changes.clear()
@@ -1854,9 +1900,11 @@ class MainWindow(QMainWindow):
         keep = set(self._selected_dc_nets(include_hidden=True))
         sorting_enabled = self.dc_table.isSortingEnabled()
         self.dc_table.setSortingEnabled(False)
-        self.dc_table.setRowCount(0)
+        with QSignalBlocker(self.dc_table):
+            self.dc_table.setRowCount(0)
         records = sorted(self._effective_power_net_records(), key=lambda record: record.net_name)
         self.dc_table.setRowCount(len(records))
+        modified_color = self._modified_color()
         for row, record in enumerate(records):
             pending = self.dc_settings.get(record.net_name)
             if pending is not None:
@@ -1874,32 +1922,25 @@ class MainWindow(QMainWindow):
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
-                    item.setForeground(self._modified_color())
+                    item.setForeground(modified_color)
                 self.dc_table.setItem(row, column, item)
         self.dc_table.setSortingEnabled(sorting_enabled)
         if keep:
-            selection = self.dc_table.selectionModel()
-            for row in range(self.dc_table.rowCount()):
-                item = self.dc_table.item(row, 0)
-                if item is not None and item.data(Qt.ItemDataRole.UserRole) in keep:
-                    selection.select(
-                        self.dc_table.model().index(row, 0),
-                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
-                    )
+            rows = [row for row in range(self.dc_table.rowCount()) if self.dc_table.item(row, 0).text() in keep]
+            _select_table_rows(self.dc_table, rows, QItemSelectionModel.SelectionFlag.Select)
         self._apply_dc_filter(self.dc_net_filter.text())
 
     def _apply_dc_filter(self, text: str) -> None:
         needle = text.strip().casefold()
+        deselect = []
         for row in range(self.dc_table.rowCount()):
             item = self.dc_table.item(row, 0)
             name = str(item.data(Qt.ItemDataRole.UserRole) or "") if item is not None else ""
             hidden = bool(needle) and needle not in name.casefold()
             self.dc_table.setRowHidden(row, hidden)
             if hidden and item is not None and item.isSelected():
-                self.dc_table.selectionModel().select(
-                    self.dc_table.model().index(row, 0),
-                    QItemSelectionModel.SelectionFlag.Deselect | QItemSelectionModel.SelectionFlag.Rows,
-                )
+                deselect.append(row)
+        _select_table_rows(self.dc_table, deselect, QItemSelectionModel.SelectionFlag.Deselect)
         self._update_dc_state()
 
     def _selected_dc_nets(self, include_hidden: bool = False) -> list[str]:
@@ -1955,6 +1996,10 @@ class MainWindow(QMainWindow):
         ground = self.dc_ground_combo.currentText().strip()
         if not ground or ground not in self._effective_active_net_names():
             QMessageBox.warning(self, "DC Setting", f"Pairing P/G NET must be an active NET in .NetList: {ground or '(empty)'}")
+            return
+        duplicates = self._duplicate_net_names([*names, ground])
+        if duplicates:
+            QMessageBox.warning(self, "DC Setting", f"Duplicate NET names cannot be edited unambiguously: {', '.join(duplicates)}")
             return
         records = {record.net_name: record for record in self._effective_power_net_records()}
         original_power = {record.net_name: record for record in self.inventory.power_net_records}
@@ -2028,13 +2073,15 @@ class MainWindow(QMainWindow):
         table = self.vrm_sink_table
         sorting_enabled = table.isSortingEnabled()
         table.setSortingEnabled(False)
-        table.setRowCount(0)
+        with QSignalBlocker(table):
+            table.setRowCount(0)
         records = sorted(self.inventory.vrm_sink_records, key=lambda record: (record.kind, record.name))
         properties = list(dict.fromkeys(key for record in self.inventory.vrm_sink_records for key, _ in record.properties))
         table.setColumnCount(len(properties) + 3)
         table.setHorizontalHeaderLabels(["Type", "Name", *properties, "Status"])
         table.setRowCount(len(records))
         status_column = len(properties) + 2
+        modified_color = self._modified_color()
         for row, record in enumerate(records):
             pending = self.vrm_sink_settings.get(record.key, {})
             values = dict(record.properties)
@@ -2048,19 +2095,14 @@ class MainWindow(QMainWindow):
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
-                    item.setForeground(self._modified_color())
+                    item.setForeground(modified_color)
                     if 2 <= column < status_column:
                         item.setToolTip(f"File value: {values.get(properties[column - 2], '')}")
                 table.setItem(row, column, item)
         table.setSortingEnabled(sorting_enabled)
         if keep:
-            selection = table.selectionModel()
-            for row in range(table.rowCount()):
-                if self._vrm_sink_key_at(row) in keep:
-                    selection.select(
-                        table.model().index(row, 0),
-                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
-                    )
+            rows = [row for row in range(table.rowCount()) if self._vrm_sink_key_at(row) in keep]
+            _select_table_rows(table, rows, QItemSelectionModel.SelectionFlag.Select)
         combo = self.vrm_sink_property_combo
         current = combo.currentText()
         combo.blockSignals(True)
@@ -2079,14 +2121,13 @@ class MainWindow(QMainWindow):
     def _apply_vrm_sink_filter(self, text: str) -> None:
         needle = text.strip().casefold()
         table = self.vrm_sink_table
+        deselect = []
         for row in range(table.rowCount()):
             hidden = bool(needle) and needle not in " ".join(self._vrm_sink_key_at(row)).casefold()
             table.setRowHidden(row, hidden)
             if hidden and table.selectionModel().isRowSelected(row, table.rootIndex()):
-                table.selectionModel().select(
-                    table.model().index(row, 0),
-                    QItemSelectionModel.SelectionFlag.Deselect | QItemSelectionModel.SelectionFlag.Rows,
-                )
+                deselect.append(row)
+        _select_table_rows(table, deselect, QItemSelectionModel.SelectionFlag.Deselect)
         self._update_vrm_sink_state()
 
     def _selected_vrm_sink_keys(self, include_hidden: bool = False) -> list[tuple[str, str]]:
@@ -2209,11 +2250,13 @@ class MainWindow(QMainWindow):
         elif selected is revert_action:
             self.revert_vrm_sink_selected()
 
+    @Slot()
     def _clear_scan_refs(self) -> None:
         if self.sender() is self._scan_thread:
             self._scan_thread = None
             self._scan_worker = None
 
+    @Slot()
     def _clear_export_refs(self) -> None:
         if self.sender() is self._export_thread:
             self._export_thread = None
@@ -2258,16 +2301,20 @@ class MainWindow(QMainWindow):
         self._scan_worker = ScanWorker(pending_path)
         self._scan_worker.moveToThread(self._scan_thread)
         self._scan_thread.started.connect(self._scan_worker.run)
-        self._scan_worker.progress.connect(self._scan_progress)
+        self._scan_worker.progress.connect(self._spd_progress)
         self._scan_worker.finished.connect(self._scan_finished)
         self._scan_worker.failed.connect(self._scan_failed)
         self._scan_worker.finished.connect(self._scan_thread.quit)
         self._scan_worker.failed.connect(self._scan_thread.quit)
         self._scan_thread.finished.connect(self._scan_worker.deleteLater)
         self._scan_thread.finished.connect(self._clear_scan_refs)
-        self._scan_thread.start()
+        self._scan_thread.finished.connect(self._scan_thread.deleteLater)
+        # Let Qt paint the busy state before the worker competes with the Python table model.
+        QTimer.singleShot(16, self._scan_thread.start)
 
-    def _scan_progress(self, message: str, current: int, total: int) -> None:
+    @Slot(str, object, object)
+    def _spd_progress(self, message: str, current: int, total: int) -> None:
+        self.progress.setRange(0, 100 if total > 0 else 0)
         if total > 0:
             percent = min(100, max(0, int(current * 100 / total)))
             self.progress.setValue(percent)
@@ -2276,8 +2323,10 @@ class MainWindow(QMainWindow):
             self.progress.setValue(0)
             detail = message
         self.status_label.setText(detail)
-        self._append_status(detail)
+        if not current or current == total:
+            self._append_status(detail)
 
+    @Slot(object)
     def _scan_finished(self, inventory: SpdInventory) -> None:
         self.spd_path = self._pending_spd_path
         self._pending_spd_path = None
@@ -2291,7 +2340,7 @@ class MainWindow(QMainWindow):
         self.refdes_component_changes.clear()
         self.refdes_activation_status_changes.clear()
         self.refdes_component_undo_stack.clear()
-        self.rebuild_refdes_groups()
+        self.refdes_by_component = inventory.refdes_by_component
         self.replacements.clear()
         self.component_renames.clear()
         self.component_clones.clear()
@@ -2303,20 +2352,22 @@ class MainWindow(QMainWindow):
         self.channel_activation_changes.clear()
         self.channel_group_changes.clear()
         self.diff_channels = list(inventory.diff_channels)
+        self._batch_edit_pending = False
         self._show_validation("", error=False)
         self.status_log.clear()
         self.populate_components()
-        self.channel_filter.clear()
+        for search in (self.channel_filter, self.port_refdes_filter, self.dc_net_filter, self.vrm_sink_filter):
+            with QSignalBlocker(search):
+                search.clear()
+        for table in (self.dc_table, self.vrm_sink_table):
+            with QSignalBlocker(table):
+                table.clearSelection()
         self._populate_channel_tree()
-        self._populate_port_refdes_table()
         self._populate_port_management_table()
         net_names = self._inventory_net_names(inventory)
-        self.port_refdes_filter.clear()
         self._set_net_selectors(self._inventory_power_nets(inventory), net_names, self._inventory_ground_nets(inventory))
         self._set_dc_ground_options(self._inventory_ground_nets(inventory), net_names)
-        self.dc_net_filter.clear()
         self._populate_dc_table()
-        self.vrm_sink_filter.clear()
         self._populate_vrm_sink_table()
         self.resistance_tab.load(self.spd_path, inventory)
         self._update_undo_component_change_action()
@@ -2329,25 +2380,29 @@ class MainWindow(QMainWindow):
         if inventory.diff_error:
             self._append_status(inventory.diff_error)
         if self.blocks:
-            self.component_list.setCurrentRow(0)
-            self._on_current_row_changed(self.component_list.currentRow())
+            with QSignalBlocker(self.component_list):
+                self.component_list.setCurrentRow(0)
+            self._on_component_selection_changed()
         else:
             self.component_label.setText("No component selected")
             self.mapping_label.setText("No PartialCkt blocks found.")
             self._set_editor_text("")
             self._populate_refdes_table()
 
+    @Slot(str)
     def _scan_failed(self, message: str) -> None:
         self._pending_spd_path = None
         self._show_worker_error(message)
 
     def populate_components(self) -> None:
-        self.component_list.clear()
+        self._editor_block = None
+        with QSignalBlocker(self.component_list):
+            self.component_list.clear()
         for block in self.blocks:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, block.component_name)
-            self.component_list.addItem(item)
             self._style_item(item, block)
+            self.component_list.addItem(item)
         if self.component_filter.text():
             self.component_filter.blockSignals(True)
             self.component_filter.clear()
@@ -2362,16 +2417,18 @@ class MainWindow(QMainWindow):
             self.component_filter.clear()
             self._show_validation("Use Validate/Convert or Revert before filtering out batch targets.", error=True)
             return
-        blocked = self.component_list.blockSignals(True)
-        for row in range(self.component_list.count()):
-            item = self.component_list.item(row)
-            name = str(item.data(Qt.ItemDataRole.UserRole) or "")
-            item.setHidden(bool(needle) and needle not in name.lower())
-            if item.isHidden():
-                item.setSelected(False)
-        self.component_list.blockSignals(blocked)
+        selection_changed = False
+        with QSignalBlocker(self.component_list):
+            for row in range(self.component_list.count()):
+                item = self.component_list.item(row)
+                name = str(item.data(Qt.ItemDataRole.UserRole) or "")
+                hidden = bool(needle) and needle not in name.lower()
+                if hidden and item.isSelected():
+                    item.setSelected(False)
+                    selection_changed = True
+                item.setHidden(hidden)
         self._update_component_header()
-        if not self._batch_edit_pending:
+        if selection_changed:
             self._on_component_selection_changed()
 
     def _update_component_header(self) -> None:
@@ -2692,14 +2749,17 @@ class MainWindow(QMainWindow):
         )
         self._export_worker.moveToThread(self._export_thread)
         self._export_thread.started.connect(self._export_worker.run)
+        self._export_worker.progress.connect(self._spd_progress)
         self._export_worker.finished.connect(self._export_finished)
         self._export_worker.failed.connect(self._show_worker_error)
         self._export_worker.finished.connect(self._export_thread.quit)
         self._export_worker.failed.connect(self._export_thread.quit)
         self._export_thread.finished.connect(self._export_worker.deleteLater)
         self._export_thread.finished.connect(self._clear_export_refs)
-        self._export_thread.start()
+        self._export_thread.finished.connect(self._export_thread.deleteLater)
+        QTimer.singleShot(16, self._export_thread.start)
 
+    @Slot(str)
     def _export_finished(self, output_path: str) -> None:
         self._populate_port_management_table()
         self.progress.setVisible(False)
@@ -2708,6 +2768,7 @@ class MainWindow(QMainWindow):
         self.status_label.setText(message)
         self._append_status(message)
 
+    @Slot(str)
     def _show_worker_error(self, message: str) -> None:
         self.progress.setVisible(False)
         self._set_busy(False)
@@ -2724,17 +2785,27 @@ class MainWindow(QMainWindow):
         box.open()
 
     def _on_current_row_changed(self, row: int) -> None:
+        if self._batch_edit_pending:
+            with QSignalBlocker(self.component_list):
+                self.component_list.setCurrentRow(self._batch_current_row, QItemSelectionModel.SelectionFlag.NoUpdate)
+                self.component_list.selectionModel().select(
+                    self._batch_selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                )
+            self._show_validation("Use Validate/Convert or Revert before changing batch targets.", error=True)
+            return
         block = self.current_block()
         if block is None:
+            self._editor_block = None
             self.component_label.setText("No component selected (0 selected)")
             self.mapping_label.setText("Select a PartialCkt to inspect or assign a model.")
             self._set_editor_text("")
-            self._populate_refdes_table()
             return
         count = len(self.selected_component_blocks())
         self.component_label.setText(f"{block.component_name} | {count} selected")
+        if block is self._editor_block:
+            return
+        self._editor_block = block
         self._show_mapping(block)
-        self._populate_refdes_table()
         self._append_status(f"Selected {block.component_name}: {block.port_count} ports, lines {block.start_line}-{block.end_line}")
         if block.component_name in self.replacements:
             self._set_editor_text(self.replacements[block.component_name])
@@ -2743,6 +2814,9 @@ class MainWindow(QMainWindow):
 
     def _on_component_selection_changed(self) -> None:
         self._on_current_row_changed(self.component_list.currentRow())
+        if self._batch_edit_pending:
+            return
+        self._populate_refdes_table()
         self._update_model_export_state()
         count = len(self.selected_component_blocks())
         self.revert_button.setText("Revert Selected" if count > 1 else "Revert")
@@ -2757,6 +2831,9 @@ class MainWindow(QMainWindow):
         if self._loading_editor or self._busy:
             return
         if len(self.selected_component_blocks()) > 1:
+            if not self._batch_edit_pending:
+                self._batch_selection = self.component_list.selectionModel().selection()
+                self._batch_current_row = self.component_list.currentRow()
             self._batch_edit_pending = True
             self._show_validation("Batch edit pending. Use Validate/Convert to apply to all selected components.", error=False)
             return
@@ -2790,17 +2867,14 @@ class MainWindow(QMainWindow):
         self._loading_editor = False
 
     def selected_component_blocks(self) -> list[PartialCktBlock]:
-        return [
-            self.blocks[row]
-            for row in range(min(len(self.blocks), self.component_list.count()))
-            if self.component_list.item(row).isSelected() and not self.component_list.item(row).isHidden()
-        ]
+        rows = sorted(index.row() for index in self.component_list.selectionModel().selectedRows())
+        return [self.blocks[row] for row in rows if row < len(self.blocks) and not self.component_list.isRowHidden(row)]
 
     def current_block(self) -> PartialCktBlock | None:
         row = self.component_list.currentRow()
-        selected = self.selected_component_blocks()
-        if 0 <= row < len(self.blocks) and self.blocks[row] in selected:
+        if 0 <= row < len(self.blocks) and self.component_list.item(row).isSelected() and not self.component_list.isRowHidden(row):
             return self.blocks[row]
+        selected = self.selected_component_blocks()
         return selected[0] if selected else None
 
     def _show_mapping(self, block: PartialCktBlock, raw_model: str | None = None) -> None:
@@ -2857,7 +2931,6 @@ class MainWindow(QMainWindow):
             self.refdes_table.setItem(row, 0, refdes_item)
             self.refdes_table.setItem(row, 1, QTableWidgetItem(record.activation_status))
         self.refdes_table.setSortingEnabled(sorting_enabled)
-        self._update_generate_port_state()
 
     def _inventory_net_names(self, inventory: SpdInventory) -> tuple[str, ...]:
         return tuple(sorted({str(name) for name in inventory.net_names if str(name)}))
@@ -2879,28 +2952,24 @@ class MainWindow(QMainWindow):
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
         self.power_net_list.blockSignals(False)
-        self.power_net_filter.clear()
+        with QSignalBlocker(self.power_net_filter):
+            self.power_net_filter.clear()
         self._apply_power_net_filter("")
         if "DGND" in reference_nets:
             self.reference_net_display.setText("Reference: Auto: DGND")
         else:
             self.reference_net_display.setText("Reference: no DGND found; Generate will ask for an exact reference NET")
         self._populate_port_refdes_table()
-        self._update_port_readiness()
-        self._update_generate_port_state()
 
     def _update_generate_port_state(self) -> None:
         action = self.generate_port_action
         if action is None:
             return
-        action.setEnabled(
-            not self._busy
-            and self.spd_path is not None
-            and self.inventory.port_insertion_offset is not None
-            and bool(self._selected_power_nets())
-            and not any(target == self._auto_reference_net() for target in self._selected_power_nets())
-            and bool(self._selected_port_refdes_names())
-        )
+        available = not self._busy and self.spd_path is not None and self.inventory.port_insertion_offset is not None
+        targets = self._selected_power_nets() if available else []
+        reference = self._auto_reference_net() if targets else None
+        has_selection = bool(targets and self._selected_port_refdes_names())
+        action.setEnabled(has_selection and reference not in targets)
         if hasattr(self, "port_generate_button"):
             self.port_generate_button.setEnabled(action.isEnabled())
             has_pending = bool(self.pending_port_requests)
@@ -2910,7 +2979,7 @@ class MainWindow(QMainWindow):
         if self.clear_pending_ports_action is not None:
             self.clear_pending_ports_action.setEnabled(not self._busy and bool(self.pending_port_requests))
         if hasattr(self, "port_readiness_banner"):
-            self._update_port_readiness()
+            self._update_port_readiness(targets, reference, has_selection)
 
     def generate_ports(self) -> None:
         names = self._selected_port_refdes_names()
@@ -2920,21 +2989,23 @@ class MainWindow(QMainWindow):
             self._append_status("Generate Port requires target/reference NET and one or more RefDes selections.")
             self._update_generate_port_state()
             return
+        active_nets = self._effective_active_net_names()
         if not reference:
-            options = [name for name in self._effective_active_net_names() if name not in targets]
+            target_set = set(targets)
+            options = [name for name in active_nets if name not in target_set]
             reference, accepted = QInputDialog.getItem(self, "Reference NET", "Select reference NET:", options, 0, False)
             if not accepted or not reference:
                 return
         existing_keys = set(self.inventory.existing_port_keys)
         pending_keys = {(request.instance, request.target_net) for request in self.pending_port_requests}
-        records = {record.refdes_name: record for record in self.effective_refdes_records()}
-        requests = [
-            PortRequest(instance=name, target_net=target, reference_net=reference)
-            for name in sorted(names)
-            for target in targets
-            if name in records and target in records[name].unique_net_names
-            and (not reference or reference in records[name].unique_net_names)
-        ]
+        records = self._refdes_record_map()
+        requests = []
+        for name in sorted(names):
+            record = records.get(name)
+            if record is None or reference not in record.unique_net_names:
+                continue
+            nets = set(record.unique_net_names)
+            requests.extend(PortRequest(name, target, reference) for target in targets if target in nets)
         if not requests:
             self._append_status("Generate Port rejected; no selected RefDes has a valid target/reference pair.")
             return
@@ -2952,7 +3023,7 @@ class MainWindow(QMainWindow):
                 inventory=self.inventory,
                 revalidate_metadata=False,
                 effective_power_nets=self._effective_power_nets(),
-                effective_net_names=self._effective_active_net_names(),
+                effective_net_names=active_nets,
             )
         except Exception as exc:
             self._append_status(f"Generate Port rejected: {exc}")
@@ -2961,7 +3032,6 @@ class MainWindow(QMainWindow):
         self.port_refdes_table.clearSelection()
         self._append_status(f"Queued {len(requests)} Port request(s): {', '.join(r.instance for r in requests)}")
         self._populate_port_management_table()
-        self._update_port_readiness()
         self._update_generate_port_state()
 
 
@@ -2990,6 +3060,9 @@ class MainWindow(QMainWindow):
 
     def _show_component_context_menu(self, position) -> None:
         if self._busy:
+            return
+        if self._batch_edit_pending:
+            self._show_validation("Use Validate/Convert or Revert before changing batch targets.", error=True)
             return
         row = self.component_list.indexAt(position).row()
         if row < 0 or row >= len(self.blocks):
@@ -3089,11 +3162,10 @@ class MainWindow(QMainWindow):
             if self.effective_component_for_refdes(record.refdes_name) == old_name:
                 self._set_refdes_effective_component(record.refdes_name, name)
         self.refdes_component_undo_stack.clear()
+        self.rebuild_refdes_groups()
         self.populate_components()
         self.component_list.setCurrentRow(row)
-        self.rebuild_refdes_groups()
         self._populate_port_refdes_table()
-        self._populate_refdes_table()
         self._update_undo_component_change_action()
         self._append_status(f"Renamed {old_name} to {name}.")
 
@@ -3188,7 +3260,6 @@ class MainWindow(QMainWindow):
 
     def _after_refdes_status_change(self, message: str) -> None:
         self.rebuild_refdes_groups()
-        self._populate_port_refdes_table()
         self._populate_refdes_table()
         self.status_label.setText(message)
         self._append_status(message)
@@ -3218,6 +3289,8 @@ class MainWindow(QMainWindow):
         self.refdes_by_component = grouped
 
     def effective_refdes_records(self) -> list[RefDesRecord]:
+        if not self.refdes_component_changes and not self.refdes_activation_status_changes:
+            return self.refdes_records.copy()
         return [
             replace(
                 record,
@@ -3226,15 +3299,20 @@ class MainWindow(QMainWindow):
                     record.refdes_name,
                     record.activation_status,
                 ),
-            )
+            ) if (record.refdes_name in self.refdes_component_changes
+                  or record.refdes_name in self.refdes_activation_status_changes) else record
             for record in self.refdes_records
         ]
 
+    def _refdes_record_map(self) -> dict[str, RefDesRecord]:
+        if self._refdes_map_source is not self.refdes_records:
+            self._refdes_map_cache = {record.refdes_name: record for record in reversed(self.refdes_records)}
+            self._refdes_map_source = self.refdes_records
+        return self._refdes_map_cache
+
     def original_component_for_refdes(self, refdes_name: str) -> str | None:
-        for record in self.refdes_records:
-            if record.refdes_name == refdes_name:
-                return record.component_name
-        return None
+        record = self._refdes_record_map().get(refdes_name)
+        return record.component_name if record is not None else None
 
     def effective_component_for_refdes(self, refdes_name: str) -> str | None:
         original = self.original_component_for_refdes(refdes_name)
@@ -3243,10 +3321,8 @@ class MainWindow(QMainWindow):
         return self.refdes_component_changes.get(refdes_name, original)
 
     def original_activation_status_for_refdes(self, refdes_name: str) -> str | None:
-        for record in self.refdes_records:
-            if record.refdes_name == refdes_name:
-                return record.activation_status
-        return None
+        record = self._refdes_record_map().get(refdes_name)
+        return record.activation_status if record is not None else None
 
     def effective_activation_status_for_refdes(self, refdes_name: str) -> str | None:
         original = self.original_activation_status_for_refdes(refdes_name)
@@ -3269,10 +3345,13 @@ class MainWindow(QMainWindow):
             self._after_refdes_status_change(f"Changed {changed} RefDes activation status value(s).")
 
     def validate_refdes_activation_status_changes(self, changes: dict[str, str]) -> list[str]:
-        known_refdes = {record.refdes_name for record in self.refdes_records}
+        known_refdes = self._refdes_record_map()
         errors: list[str] = []
-        for refdes_name in sorted({name for name in changes if name not in known_refdes}):
+        for refdes_name in sorted(changes.keys() - known_refdes.keys()):
             errors.append(f"Unknown RefDes: {refdes_name}")
+        unsupported = [name for name in changes if name in known_refdes and known_refdes[name].activation_status == "Unknown"]
+        if unsupported:
+            errors.append(f"Unsupported .Connect Usage on {len(unsupported)} RefDes, including {unsupported[0]}.")
         for activation_status in sorted({status for status in changes.values() if status not in VALID_ACTIVATION_STATUSES}):
             errors.append(f"Unknown Activation Status: {activation_status}")
         return errors
@@ -3320,14 +3399,10 @@ class MainWindow(QMainWindow):
                 validation_errors.append(
                     f"Component mismatch for {refdes_name}: expected {expected}, got {imported_component}"
                 )
-        for refdes_name, activation_status in statuses.items():
-            if refdes_name not in current_refdes:
-                continue
-            if activation_status in VALID_ACTIVATION_STATUSES:
-                continue
-            if activation_status == "Unknown" and self.original_activation_status_for_refdes(refdes_name) == "Unknown":
-                continue
-            validation_errors.append(f"Unknown Activation Status: {activation_status}")
+        validation_errors.extend(self.validate_refdes_activation_status_changes({
+            name: status for name, status in statuses.items()
+            if name in current_refdes and status != self.original_activation_status_for_refdes(name)
+        }))
         return validation_errors
 
     def import_refdes_status_file(self, path: str | Path) -> None:
@@ -3578,10 +3653,10 @@ class MainWindow(QMainWindow):
         return statuses, components, requires_full_inventory, errors
 
     def _refresh_current_item(self) -> None:
-        for row, block in enumerate(self.blocks):
-            item = self.component_list.item(row)
-            if item is not None and item.isSelected() and not item.isHidden():
-                self._style_item(item, block)
+        for item in self.component_list.selectedItems():
+            row = self.component_list.row(item)
+            if 0 <= row < len(self.blocks) and not item.isHidden():
+                self._style_item(item, self.blocks[row])
 
     def _style_item(self, item: QListWidgetItem, block: PartialCktBlock) -> None:
         item.setText(self._item_text(block))

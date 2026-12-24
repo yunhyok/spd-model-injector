@@ -85,7 +85,7 @@ def apply_theme(window: QWidget) -> None:
             border-right: 1px solid #505761; border-bottom: 1px solid #626c7a;
             padding: 5px 7px; font-weight: 600;
         }
-        QTableWidget { gridline-color: #3d444f; }
+        QTableView { gridline-color: #3d444f; }
         QTableCornerButton::section { background: #353a42; border: none; }
         QPlainTextEdit#model_editor { background: #15181d; padding: 6px; }
         QPlainTextEdit#output_log { background: #1a1d22; color: #becbdc; padding: 4px; }

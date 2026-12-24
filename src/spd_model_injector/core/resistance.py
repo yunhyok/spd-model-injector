@@ -7,11 +7,12 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from spd_model_injector.core.spd import ConnectNode, SpdInventory
+    from spd_model_injector.core.spd import ConnectNode, RefDesRecord, SpdInventory
 
 
 MODELS = {
@@ -62,27 +63,23 @@ class ResistanceSection:
     error: str = ""
 
 
-_PIN = re.compile(r'\.Pin\s+Name\s*=\s*"(Positive|Negative) Pin"\s*\n(.*?)^\.EndPin[ \t]*$', re.I | re.M | re.S)
+_PIN = re.compile(r'\s*\.Pin\s+Name\s*=\s*"(Positive|Negative) Pin"\s*\n', re.IGNORECASE)
+_END_PIN = re.compile(r"^\.EndPin[ \t]*$", re.MULTILINE | re.IGNORECASE)
 _MAP = re.compile(
     r'\.Map\s+CircuitName\s*=\s*(\S+)\s+CircuitPinName\s*=\s*(\S+)\s+'
-    r'\.Node\s+Name\s*=\s*Node\S*?::(\S+)\s+\.EndMap\s*', re.I
+    r'\.Node\s+Name\s*=\s*Node\S*?::(\S+)\s+\.EndMap\s*', re.IGNORECASE
 )
 
 
-def _terminals(body: str) -> tuple[Terminal | None, Terminal | None]:
-    # Only offer to rebuild plain component mappings. Manual nodes and extra pin
-    # attributes remain available for header edits without rewriting their body.
-    pins = list(_PIN.finditer(body))
-    if len(pins) != 2 or _PIN.sub("", body).strip():
-        return None, None
-    result = {}
-    for pin in pins:
-        mappings = pin[2].strip()
-        entries = _MAP.findall(mappings)
-        if not entries or _MAP.sub("", mappings).strip() or len({(r, n) for r, _, n in entries}) != 1:
-            return None, None
-        result[pin[1].lower()] = Terminal(entries[0][0], entries[0][2], tuple(p for _, p, _ in entries))
-    return result.get("positive"), result.get("negative")
+def _terminal(text: str) -> tuple[str, Terminal] | None:
+    pin = _PIN.match(text)
+    if not pin:
+        return None
+    mappings = text[pin.end():].strip()
+    entries = _MAP.findall(mappings)
+    if not entries or _MAP.sub("", mappings).strip() or len({(r, n) for r, _, n in entries}) != 1:
+        return None
+    return pin[1].lower(), Terminal(entries[0][0], entries[0][2], tuple(p for _, p, _ in entries))
 
 
 def _fields(header: str) -> dict[str, str]:
@@ -114,6 +111,8 @@ def scan_resistance(
         header = data[start:header_end].decode("utf-8").rstrip("\r\n")
         active = _fields(header).get("simulationtype") == "3"
         records = []
+        # Many measurements share identical pin maps. Keep this cache local to the scan.
+        terminal = lru_cache(maxsize=512)(_terminal)
         for (left, offset), (right, closing) in zip(markers[1:-1:2], markers[2:-1:2], strict=True):
             if (left, right) != ("resistance", "endresistance"):
                 raise ValueError("Overlapping or unpaired PowerDC resistance blocks.")
@@ -123,14 +122,22 @@ def scan_resistance(
             fields = _fields(line)
             body = data[line_end:closing].decode("utf-8").replace("\r\n", "\n")
             if (not fields.get("name") or not block_end or not line_end or body.lstrip().startswith("+")
-                    or data[closing:block_end].strip().lower() != b".endresistance"
-                    or re.search(r"(?im)^[ \t]*\.(?!(?:End)?(?:Pin|Map|Node)\b)", body)):
+                    or data[closing:block_end].strip().lower() != b".endresistance"):
                 raise ValueError("Unsupported or incomplete .Resistance block.")
+            pins = _END_PIN.split(body, maxsplit=2)
+            terminals = {}
+            if len(pins) == 3 and not pins[2].strip():
+                terminals = dict(pair for text in pins[:2] if (pair := terminal(text)) is not None)
+            if len(terminals) != 2:
+                # Manual maps can be retained for property edits. Foreign sections cannot be deleted safely.
+                terminals.clear()
+                if re.search(r"(?im)^[ \t]*\.(?!(?:End)?(?:Pin|Map|Node)\b)", body):
+                    raise ValueError("Unsupported or incomplete .Resistance block.")
             for flag in ("mode", "shortvrm", "otherckt", "checked"):
                 if fields.get(flag, "1") not in ("0", "1"):
                     raise ValueError(f"Unsupported {flag} in {fields['name']}.")
             value = Measurement(
-                fields["name"], *_terminals(body),
+                fields["name"], terminals.get("positive"), terminals.get("negative"),
                 mode="Partial" if fields.get("mode") == "0" else "Loop",
                 model=int(fields.get("model", "0")),
                 short_vrm=fields.get("shortvrm") != "0",
@@ -189,19 +196,42 @@ def _validate(value: Measurement, old: Measurement | None) -> None:
         raise ValueError("DC-R Spec must be a finite, non-negative number in ohms or blank.")
 
 
+class _TerminalLookup:
+    """Reuse .Connect reads within one validation or export, never across file changes."""
+
+    def __init__(self, path: Path, inventory: SpdInventory) -> None:
+        self.path = path
+        self.records: dict[str, RefDesRecord | None] = {}
+        self.nodes: dict[str, dict[str, list[ConnectNode]]] = {}
+        for record in inventory.refdes_records:
+            name = record.refdes_name
+            self.records[name] = None if name in self.records else record
+
+    def resolve(self, terminal: Terminal) -> list[ConnectNode]:
+        from spd_model_injector.core.spd import read_connect_nodes
+
+        name = terminal.refdes
+        record = self.records.get(name)
+        if record is None:
+            raise ValueError(f"Unknown or duplicate RefDes: {name}.")
+        if name not in self.nodes:
+            by_net: dict[str, list[ConnectNode]] = {}
+            for node in read_connect_nodes(self.path, record):
+                by_net.setdefault(node.net_name, []).append(node)
+            for pins in by_net.values():
+                pins.sort(key=lambda node: node.pin)
+            self.nodes[name] = by_net
+        nodes = self.nodes[name].get(terminal.net)
+        if not nodes:
+            raise ValueError(f"No pins found on {name} / {terminal.net}.")
+        return nodes
+
+
 def terminal_nodes(path: Path, inventory: SpdInventory, terminal: Terminal) -> list[ConnectNode]:
-    from spd_model_injector.core.spd import read_connect_nodes
-
-    records = [r for r in inventory.refdes_records if r.refdes_name == terminal.refdes]
-    if len(records) != 1:
-        raise ValueError(f"Unknown or duplicate RefDes: {terminal.refdes}.")
-    nodes = [n for n in read_connect_nodes(path, records[0]) if n.net_name == terminal.net]
-    if not nodes:
-        raise ValueError(f"No pins found on {terminal.refdes} / {terminal.net}.")
-    return sorted(nodes, key=lambda n: n.pin)
+    return _TerminalLookup(path, inventory).resolve(terminal)
 
 
-def _pin_text(path: Path, inventory: SpdInventory, value: Measurement) -> str:
+def _pin_text(lookup: _TerminalLookup, value: Measurement) -> str:
     from spd_model_injector.core.spd import _package_node_base
 
     lines = []
@@ -209,7 +239,7 @@ def _pin_text(path: Path, inventory: SpdInventory, value: Measurement) -> str:
     for side, terminal in (("Positive", value.positive), ("Negative", value.negative)):
         if terminal is None or not terminal.net:
             raise ValueError(f"Select the {side} RefDes and NET.")
-        nodes = terminal_nodes(path, inventory, terminal)
+        nodes = lookup.resolve(terminal)
         wanted = set(terminal.pins)
         selected = [n for n in nodes if n.pin in wanted] if wanted else nodes
         found = {n.pin for n in selected}
@@ -232,7 +262,8 @@ def _pin_text(path: Path, inventory: SpdInventory, value: Measurement) -> str:
 
 
 def build_resistance_edits(
-    path: Path, inventory: SpdInventory, changes: Mapping[int, Measurement | None], enable_mode: bool = False
+    path: Path, inventory: SpdInventory, changes: Mapping[int, Measurement | None], enable_mode: bool = False,
+    *, validate_only: bool = False,
 ) -> list[tuple[int, int, str]]:
     """Resolve the same staged edits during dialog validation and atomic export."""
     section = inventory.resistance
@@ -242,6 +273,7 @@ def build_resistance_edits(
     names = Counter(record.value.name.casefold() for i, record in enumerate(records) if i not in changes)
     names.update(value.name.casefold() for value in changes.values() if value is not None)
     edits, additions = [], []
+    lookup = None
     for index, value in sorted(changes.items()):
         if type(index) is not int or index < 0:
             raise ValueError("Invalid resistance row.")
@@ -249,29 +281,37 @@ def build_resistance_edits(
         if value is None:
             if record is None:
                 raise ValueError("Cannot delete an unknown measurement.")
-            edits.append((record.start, record.end, ""))
+            if not validate_only:
+                edits.append((record.start, record.end, ""))
             continue
         old = record.value if record else None
         _validate(value, old)
         if (not old or old.name != value.name) and names[value.name.casefold()] > 1:
             raise ValueError(f"Duplicate resistance name: {value.name}.")
+        pins = None
+        if not old or (value.positive, value.negative) != (old.positive, old.negative):
+            if old and (old.positive is None or old.negative is None):
+                raise ValueError("Custom pin mappings cannot be rebuilt. Edit the measurement settings only.")
+            if lookup is None:
+                lookup = _TerminalLookup(path, inventory)
+            pins = _pin_text(lookup, value)
+        if validate_only:
+            continue
         props = _properties(value)
         if record is None:
-            additions.append(_rewrite(".Resistance", props) + _pin_text(path, inventory, value) + ".EndResistance\n")
+            additions.append(_rewrite(".Resistance", props) + pins + ".EndResistance\n")
             continue
         previous = _properties(old)
         header = _rewrite(record.header, {k: v for k, v in props.items() if previous[k] != v})
-        if (value.positive, value.negative) == (old.positive, old.negative):
+        if pins is None:
             edits.append((record.start, record.header_end, header))
         else:
-            if old.positive is None or old.negative is None:
-                raise ValueError("Custom pin mappings cannot be rebuilt. Edit the measurement settings only.")
-            edits.append((record.start, record.end, header + _pin_text(path, inventory, value) + ".EndResistance\n"))
+            edits.append((record.start, record.end, header + pins + ".EndResistance\n"))
     if additions:
         text = "".join(additions)
         if section.start is None:
             text = ".PowerDC SimulationType = 3\n" + text + ".EndPowerDC\n\n"
         edits.append((section.insertion, section.insertion, text))
-    if enable_mode and not section.active and section.start is not None:
+    if enable_mode and not validate_only and not section.active and section.start is not None:
         edits.append((section.start, section.header_end, _rewrite(section.header, {"SimulationType": "3"})))
     return edits

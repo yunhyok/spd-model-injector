@@ -13,7 +13,7 @@ def test_export_preserves_existing_output_on_write_failure(tmp_path: Path, monke
     output.write_bytes(b"previous successful export")
     inventory = scan_spd_inventory(source)
 
-    def fail_copy(src, dst, start, end, pending_cr):
+    def fail_copy(src, dst, start, end, pending_cr, **kwargs):
         dst.write(b"incomplete")
         raise OSError("disk full")
 
@@ -104,6 +104,87 @@ def test_scan_spd_reports_progress_while_searching_large_files(tmp_path: Path) -
     assert any(message.startswith("Found C1") for message, _, _ in events)
     assert events[-1][0] == "Scan complete: 1 PartialCkt blocks, 0 RefDes records"
     assert events[-1][1] == events[-1][2] == spd_path.stat().st_size
+
+
+@pytest.mark.parametrize("window", [13, 32, 64])
+def test_scan_windows_keep_offsets_and_skip_geometry(tmp_path, monkeypatch, window):
+    monkeypatch.setattr(spd, "_SCAN_WINDOW", window)
+    source = tmp_path / "windows.spd"
+    raw = (
+        b".partialckt IC ExtNode = a\r\n+ b\r\n.Connect IGNORE ME\r\n.NetList\r\n.EndPartialCkt\r\n"
+        + b"geometry\r\n" * 100 + b"geometry" * 100 + b"\r\n"
+        b".PartialCkt C ExtNode = 1 2\r\nC 1 2 10p\r\n.EndPartialCkt\r\n"
+        b".Connect U1 IC\r\n+ Usage = 0b1000\r\n+ $Package.Node1::VDD\r\n- $Package.Node2::GND\r\n.EndC\r\n"
+        b".NetList\r\nVDD -> PowerNets\r\nGND -> GroundNets\r\n.EndNetList"
+    )
+    source.write_bytes(raw)
+    decode = spd._decode_line
+
+    def decode_header(line):
+        assert b"geometry" not in line
+        return decode(line)
+
+    monkeypatch.setattr(spd, "_decode_line", decode_header)
+    events = []
+    inv = scan_spd_inventory(source, lambda *args: events.append(args))
+    first, second = inv.blocks
+    assert first.block_start_offset == 0 and first.ext_nodes == ["a", "b"]
+    assert (first.start_line, first.end_line, second.start_line, second.end_line) == (1, 5, 107, 109)
+    assert raw[second.body_start_offset:second.body_end_offset] == b"C 1 2 10p\r\n"
+    record, = inv.refdes_records
+    assert record.activation_status == "Enabled" and record.package_node_count == 2
+    assert raw[record.connect_line_end_offset:].startswith(b"+ $Package.")
+    assert inv.power_nets == ("VDD",) and inv.ground_nets == ("GND",)
+    offsets = [pos for message, pos, _ in events if message == "Locating SPD sections"]
+    assert offsets == sorted(set(offsets)) and len(offsets) > 5
+    assert events[-1][0].startswith("Scan complete") and events[-1][1:] == (len(raw), len(raw))
+
+
+def test_scan_and_export_detect_changes_during_progress(tmp_path, monkeypatch):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_bytes(b"geometry\n" * 100)
+    output.write_bytes(b"previous")
+    monkeypatch.setattr(spd, "_SCAN_WINDOW", 64)
+    monkeypatch.setattr(spd, "_CHUNK_SIZE", 32)
+
+    def change_file(message, current, total):
+        if message == "Reading simulation settings" or (message == "Writing new SPD" and current == 64):
+            with source.open("ab") as handle:
+                handle.write(b"changed\n")
+
+    with pytest.raises(ValueError, match="changed during scan"):
+        scan_spd_inventory(source, change_file)
+    inv = scan_spd_inventory(source)
+    monkeypatch.setattr(spd, "_scan_port_and_netlist", lambda *a, **k: pytest.fail("unnecessary re-scan"))
+    with pytest.raises(ValueError, match="changed during export"):
+        write_spd_with_replacements(source, output, [], {}, inventory=inv, progress_callback=change_file)
+    assert output.read_bytes() == b"previous"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_port_batch_reads_each_instance_once_and_preserves_terminal_roles(tmp_path, monkeypatch):
+    source = tmp_path / "ports.spd"
+    source.write_bytes(
+        b".Connect U1 IC\n1 $Package.Node1::A\n2 $Package.Node2::B\n"
+        b"3 $Package.Node12::GND\n4 $Package.Node3::GND\n.EndC\n"
+        b".Port\nPort1_U2::A Auto\n+ PositiveTerminal $Package.Node5::A\n"
+        b"+ $Package.Node6::NegativeTerminal\n+ NegativeTerminal $Package.Node7::GND\n.EndPort\n"
+        b".NetList\nA -> PowerNets\nB\nGND -> GroundNets\n.EndNetList\n"
+    )
+    inv = scan_spd_inventory(source)
+    port, = inv.port_records
+    assert (port.positive_node_count, port.negative_node_count) == (2, 1)
+    calls = []
+
+    def read(path, record):
+        calls.append(record.refdes_name)
+        return read_connect_nodes(path, record)
+
+    monkeypatch.setattr(spd, "read_connect_nodes", read)
+    batch = [PortRequest("U1", net, "GND") for net in ("A", "B")]
+    first, second = spd.validate_port_requests(source, batch, inventory=inv)
+    assert calls == ["U1"]
+    assert first[3] == second[3] == ("$Package.Node3::GND", "$Package.Node12::GND")
 
 
 def test_scan_spd_handles_non_utf8_partialckt_body_lines(tmp_path: Path) -> None:
@@ -482,6 +563,31 @@ def test_removing_usage_preserves_other_continuation_fields_and_quoted_text(tmp_
     write_spd_with_replacements(source, output, [], {}, refdes_activation_status_changes={"X1": "Automatic"})
     assert output.read_text() == text.replace(" Usage = 0b1000", "")
     assert scan_spd_inventory(output).refdes_records[0].activation_status == "Automatic"
+
+
+def test_activation_changes_retain_independent_usage_flag(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_bytes(
+        b".Connect X1 CAP Usage = 0b1000000000 Checked = 1\n.EndC\n"
+        b".Connect X2 CAP\n+ Usage = 0b1000001000 Checked = 1\n.EndC\n"
+        b".Connect X3 CAP Usage = 0b1000111000 Checked = 1\n.EndC\n"
+    )
+    inv = scan_spd_inventory(source)
+    assert [r.activation_status for r in inv.refdes_records] == ["Automatic", "Enabled", "Disabled"]
+    changes = {"X1": "Enabled", "X2": "Disabled", "X3": "Automatic"}
+    write_spd_with_replacements(source, output, [], {}, inventory=inv, refdes_activation_status_changes=changes)
+    saved = scan_spd_inventory(output)
+    assert {r.refdes_name: r.activation_status for r in saved.refdes_records} == changes
+    assert output.read_text().count("Usage = 0b100") == 3
+    assert "+ Usage = 0b1000111000 Checked = 1\n" in output.read_text()
+
+
+def test_unknown_usage_cannot_be_erased_by_status_import(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_bytes(b".Connect X1 CAP Usage = 0b1010\n.EndC\n")
+    with pytest.raises(ValueError, match="unsupported .Connect Usage"):
+        write_spd_with_replacements(source, output, [], {}, refdes_activation_status_changes={"X1": "Enabled"})
+    assert not output.exists()
 
 
 def test_duplicate_usage_fields_do_not_write_ambiguous_changes(tmp_path):

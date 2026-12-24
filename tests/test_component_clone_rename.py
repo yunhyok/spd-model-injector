@@ -117,6 +117,36 @@ def test_clone_writer_rejects_invalid_or_unknown_identities(tmp_path: Path) -> N
         write_spd_with_replacements(no_part, output, inv.blocks, {}, component_clones={"Y": "X"})
 
 
+@pytest.mark.parametrize("options", [
+    {"component_clones": {"extra": "C1"}},
+    {"component_renames": {"C1": "EXTRA"}},
+    {"component_renames": {"C1": "c2"}},
+    {"component_clones": {"new": "C1", "NEW": "C2"}},
+    {"component_renames": {"C1": "NEW"}, "component_clones": {"new": "C2"}},
+])
+def test_reject_name_collision_including_part_without_model(tmp_path, options):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    source.write_bytes((".Part Extra W=3\n" + _board()).encode())
+    inv = scan_spd_inventory(source)
+    with pytest.raises(ValueError, match="collision"):
+        write_spd_with_replacements(source, output, inv.blocks, {}, inventory=inv, **options)
+    assert not output.exists()
+
+
+def test_clone_ignores_model_body_and_rejects_duplicate_part(tmp_path):
+    source, output = tmp_path / "in.spd", tmp_path / "out.spd"
+    board = _board().replace("R 1 2 2", ".Part C1 embedded")
+    source.write_bytes(board.encode())
+    inv = scan_spd_inventory(source)
+    write_spd_with_replacements(source, output, inv.blocks, {}, component_clones={"C3": "C1"})
+    assert ".Part C3 W=1\n+ description=source\n" in output.read_text()
+    source.write_bytes((board + ".Part c1 W=4\n").encode())
+    inv = scan_spd_inventory(source)
+    with pytest.raises(ValueError, match=r"Duplicate \.Part"):
+        write_spd_with_replacements(source, output, inv.blocks, {}, component_clones={"C4": "C1"})
+    assert ".Part C3 W=1\n" in output.read_text()
+
+
 def test_clone_and_reassign_adjacent_connect_keep_both_edits(tmp_path):
     source, output = tmp_path / "in.spd", tmp_path / "out.spd"
     source.write_bytes(_board().encode())

@@ -1,5 +1,6 @@
 import os
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -18,7 +19,11 @@ from PySide6.QtWidgets import (
 )
 
 from spd_model_injector.core.resistance import Measurement, Terminal
-from spd_model_injector.core.spd import scan_spd_inventory, write_spd_with_replacements
+from spd_model_injector.core.spd import (
+    ConnectNode,
+    scan_spd_inventory,
+    write_spd_with_replacements,
+)
 from spd_model_injector.ui.main_window import MainWindow
 from spd_model_injector.ui.resistance import MeasurementDialog
 from spd_model_injector.ui.workers import ScanWorker
@@ -59,9 +64,9 @@ def window(tmp_path):
 
 def test_measurements_batch_filter_sort_delete_revert_and_clear(window):
     tab = window.resistance_tab
-    tab.table.sortItems(1, Qt.SortOrder.DescendingOrder)
+    tab.table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
     tab.search.setText("p-")
-    tab.table.sortItems(1, Qt.SortOrder.AscendingOrder)
+    tab.table.sortByColumn(1, Qt.SortOrder.AscendingOrder)
     tab.table.selectAll()
     assert set(tab.selected()) == {0, 1}
     dialog = MeasurementDialog(tab, tab.selected())
@@ -92,6 +97,49 @@ def test_measurements_batch_filter_sort_delete_revert_and_clear(window):
     assert not tab.enable_mode
 
 
+def test_large_batch_keeps_duplicate_names_distinct_through_sort_and_revert(window):
+    tab = window.resistance_tab
+    section = tab.inventory.resistance
+    records = (section.records[0], section.records[2]) * 2048
+    tab.load(tab.path, replace(tab.inventory, resistance=replace(section, records=records)))
+    tab.table.selectAll()
+    tab.table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+    assert set(tab.selected()) == set(range(len(records)))
+    dialog = MeasurementDialog(tab, tab.selected())
+    dialog.enabled.setCurrentText("No")
+    dialog.accept()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    assert len(tab.changes) == len(records) and all(not value.enabled for value in tab.changes.values())
+    assert len(tab.selected()) == len(records) and len(tab.table.selectionModel().selection()) == 1
+    tab.search.setText("P-A")
+    tab.table.selectAll()
+    tab.table.sortByColumn(4, Qt.SortOrder.AscendingOrder)
+    assert set(tab.selected()) == set(range(0, len(records), 2))
+    tab.revert_selected()
+    assert set(tab.changes) == set(range(1, len(records), 2))
+    assert tab.summary.text() == "2048/4096 shown · 2048 selected · 2048 pending"
+
+
+def test_unicode_filter_refreshes_after_rename_and_preserves_hidden_drafts(window):
+    tab = window.resistance_tab
+    tab.apply([0], {"name": "Straße 저항"})
+    tab.search.setText("STRASSE")
+    tab.table.selectAll()
+    assert tab.selected() == [0]
+    tab.apply(tab.selected(), {"name": "변경 저항"})
+    assert not tab.selected() and tab.table.model().rowCount() == 0
+    tab.search.setText("변경")
+    assert tab.table.model().index(0, 1).data() == "변경 저항"
+    tab.search.setText("Loop")
+    tab.table.selectAll()
+    tab.delete_selected()
+    assert tab.changes[0].name == "변경 저항" and tab.changes[2] is None
+    tab.search.clear()
+    tab.table.selectRow(0)
+    tab.table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+    assert tab.selected() == [0] and tab.table.currentIndex().data(Qt.ItemDataRole.UserRole) == 0
+
+
 def test_add_edit_delete_export_and_reload(window, tmp_path, monkeypatch):
     tab = window.resistance_tab
     initial = window.spd_path.read_bytes()
@@ -117,7 +165,7 @@ def test_add_edit_delete_export_and_reload(window, tmp_path, monkeypatch):
     dialog.accept()
     assert tab.changes[3].name == "RESI_U1_VCC_GND"
     assert tab.selected() == [3] and not tab.search.text()
-    assert tab.table.rowCount() == 4
+    assert tab.table.model().rowCount() == 4
     window._set_busy(True)
     assert not tab.table.isEnabled() and not tab.export_button.isEnabled()
     window._set_busy(False)
@@ -134,7 +182,7 @@ def test_add_edit_delete_export_and_reload(window, tmp_path, monkeypatch):
     tab.search.setText("Loop")
     window.load_spd(out)
     _wait(window)
-    assert not tab.changes and not tab.search.text() and tab.table.rowCount() == 3
+    assert not tab.changes and not tab.search.text() and tab.table.model().rowCount() == 3
     assert not window._has_staged_spd_changes()
 
 
@@ -171,12 +219,35 @@ def test_pin_picker_filter_preserves_hidden_selection_and_reset_uses_all(window,
     assert editor.value().pins == ()
 
 
+def test_bulk_pin_picker_restores_ranges_and_keeps_filtered_pins(window, monkeypatch):
+    tab = window.resistance_tab
+    dialog = MeasurementDialog(tab, [])
+    editor = dialog.terminals[0]
+    editor.refdes.setCurrentText("U1")
+    editor.net.setCurrentText("VCC")
+    nodes = [ConnectNode(f"A{i:04}", f"$Package.Node{i}::VCC", "VCC") for i in range(4096)]
+    chosen = tuple(node.pin for node in nodes if node.pin != "A2000")
+    editor.pins.setText(", ".join(chosen))
+    monkeypatch.setattr("spd_model_injector.ui.resistance.terminal_nodes", lambda *_: nodes)
+
+    def check(picker):
+        pins = picker.findChild(QListWidget)
+        assert len(pins.selectionModel().selection()) == 2
+        picker.findChild(QLineEdit).setText("A2000")
+        assert picker.findChild(QLabel).text() == "4095 of 4096 selected"
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", check)
+    editor.choose_pins(tab)
+    assert editor.value().pins == chosen
+
+
 def test_spec_sort_handles_scientific_notation_and_keeps_row_identity(window):
     tab = window.resistance_tab
     tab.apply([0], {"max_resistance": "1e-3"})
     tab.apply([1], {"max_resistance": "0.12"})
-    tab.table.sortItems(4, Qt.SortOrder.AscendingOrder)
-    assert [tab.table.item(i, 4).text() for i in range(3)] == ["", "1e-3", "0.12"]
+    tab.table.sortByColumn(4, Qt.SortOrder.AscendingOrder)
+    assert [tab.table.model().index(i, 4).data() for i in range(3)] == ["", "1e-3", "0.12"]
     tab.table.selectRow(1)
     assert tab.selected() == [0]
 

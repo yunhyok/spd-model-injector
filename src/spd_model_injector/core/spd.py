@@ -1,26 +1,28 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from pathlib import Path
 import math
+import mmap
 import os
 import re
-import mmap
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Callable, Mapping, Sequence
 
 from spd_model_injector.core.resistance import Measurement, ResistanceSection, build_resistance_edits, scan_resistance
 from spd_model_injector.core.spice import prepare_model_for_partialckt
 
 _PARTIAL_RE = re.compile(r"^\.PartialCkt\s+(.+?)\s+ExtNode\s*=\s*(.*)$", re.IGNORECASE)
 _PARTIAL_START_RE = re.compile(r"^\.PartialCkt(?:\s|$)", re.IGNORECASE)
-_END_PARTIAL_RE = re.compile(r"^\.EndPartialCkt(?:\s|$)", re.IGNORECASE)
 _CONNECT_RE = re.compile(r"^\.Connect\s+(\S+)\s+(\S+)(?:\s+(.*))?$", re.IGNORECASE)
 _END_CONNECT_RE = re.compile(r"^\.EndC(?:\s|$)", re.IGNORECASE)
 # Connection entries use numeric pins for discrete parts and alphanumeric pins
 # (for example ``A10`` or ``LGA_A10``) for DUT/LGA packages.  Requiring the
 # package-node token avoids mistaking ``Usage = ...`` or ``.EndC`` for a pin.
 _CONNECT_NODE_RE = re.compile(r"^\s*[A-Za-z0-9_./+-]+\s+(\$Package\.Node\S*)(?:\s|$)", re.IGNORECASE)
+_PORT_HEADER_RE = re.compile(rb"\n(Port([0-9]+)\S*)(?=\s|$)", re.IGNORECASE)
+_PORT_TERMINAL_RE = re.compile(r"^\+\s*(PositiveTerminal|NegativeTerminal)\b", re.IGNORECASE)
+_PORT_NODE_RE = re.compile(r"\$Package\.Node\S+", re.IGNORECASE)
 _GROUND_TOKEN_RE = re.compile(r"^(?:[A-Z]?GND[A-Z0-9]*|[A-Z]?VSS[A-Z0-9]*|[A-Z]?GROUND[A-Z0-9]*)$")
 _POWER_TOKEN_RE = re.compile(
     r"^(?:VDD[A-Z0-9]*|VCC[A-Z0-9]*|VPP[A-Z0-9]*|VNN[A-Z0-9]*|VEE[A-Z0-9]*|"
@@ -210,7 +212,7 @@ class SpdInventory:
     diff_insertion_offset: int | None = None
     vrm_sink_records: tuple[VrmSinkRecord, ...] = ()
     source_signature: tuple[int, int, int, int] | None = None
-    resistance: ResistanceSection = ResistanceSection()
+    resistance: ResistanceSection = field(default_factory=ResistanceSection)
     diff_error: str = ""
     refdes_by_component: dict[str, list[RefDesRecord]] = field(init=False)
 
@@ -225,158 +227,154 @@ def scan_spd(path: str | Path, progress_callback: ProgressCallback | None = None
     return scan_spd_inventory(path, progress_callback).blocks
 
 
+_SCAN_WINDOW = 8 * _CHUNK_SIZE
+_MARKERS = re.compile(
+    rb"[ \t]*(\.(?:(?:End)?(?:PartialCkt|Port|NetList|DiffChannels|PowerDC|Resistance)|Connect|VRM|Sink)"
+    rb"|\* (?:Port|DiffChannel) description lines)(?=[ \t\r\n]|$)", re.IGNORECASE
+)
+
+
+def _iter_marker_matches(data: mmap.mmap, pattern: re.Pattern[bytes], progress_callback: ProgressCallback | None = None):
+    """Anchor at real line starts, giving the UI a turn between bounded regex searches."""
+    first = pattern.match(data)
+    if first:
+        yield 0, first
+    # A literal newline prefix lets the regex engine skip geometry in native code.
+    after_lf = re.compile(rb"\n" + pattern.pattern, pattern.flags)
+    start = 0
+    while start < len(data):
+        end = min(start + _SCAN_WINDOW, len(data))
+        if end < len(data):
+            boundary = data.rfind(b"\n", start + 1, end)
+            if boundary < 0:  # One line is longer than a window.
+                boundary = data.find(b"\n", end)
+            end = boundary if boundary >= 0 else len(data)
+        for match in after_lf.finditer(data, start, end):
+            yield match.start() + 1, match
+        if progress_callback and end < len(data):
+            progress_callback("Locating SPD sections", end, len(data))
+        start = end
+
+
+def _count_lines(data: mmap.mmap, begin: int, end: int) -> int:
+    return sum(data[pos:min(pos + _SCAN_WINDOW, end)].count(b"\n") for pos in range(begin, end, _SCAN_WINDOW))
+
+
+def _section_offsets(
+    data: mmap.mmap, progress_callback: ProgressCallback | None = None, *, pattern: re.Pattern[bytes] = _MARKERS,
+) -> tuple[dict[bytes, list[int]], list[tuple[str, int]]]:
+    offsets: dict[bytes, list[int]] = {}
+    powerdc: list[tuple[str, int]] = []
+    partial = None
+    for start, match in _iter_marker_matches(data, pattern, progress_callback):
+        key = match[1].lower()
+        if key in (b".partialckt", b".endpartialckt", b".connect") and match.start(1) != start:
+            continue
+        if key == b".partialckt":
+            if partial is not None:
+                line = 1 + _count_lines(data, 0, partial)
+                raise ValueError(f"Nested .PartialCkt before closing block at line {line}.")
+            partial = start
+        elif key == b".endpartialckt":
+            if partial is None:
+                continue
+            partial = None
+        elif partial is not None:
+            continue  # Never interpret simulation settings embedded in a SPICE body.
+        if key.endswith((b"powerdc", b"resistance")):
+            powerdc.append((key[1:].decode("ascii"), start))
+        else:
+            offsets.setdefault(key, []).append(start)
+    if partial is not None:
+        line = 1 + _count_lines(data, 0, partial)
+        raise ValueError(f"Missing .EndPartialCkt for block at line {line}.")
+    return offsets, powerdc
+
+
+def _header_lines(data: mmap.mmap, start: int, *, connection: bool = False) -> tuple[list[str], int]:
+    data.seek(start)
+    lines = [_decode_line(data.readline())]
+    while True:
+        end = data.tell()
+        if data[end:end + 1] not in (b"+", b" ", b"\t"):
+            return lines, end
+        line = _decode_line(data.readline())
+        if not line.lstrip().startswith("+") or (connection and _CONNECT_NODE_RE.match(line)):
+            return lines, end
+        lines.append(line)
+
+
+def _scan_connection(data: mmap.mmap, start: int) -> RefDesRecord | None:
+    lines, end = _header_lines(data, start, connection=True)
+    record = _parse_connect_line(lines[0], start_offset=start, end_offset=end)
+    if record is None:
+        return None
+    header = "".join(lines)
+    counts: dict[str, int] = {}
+    package_nodes = 0
+    data.seek(end)
+    while data.tell() < len(data):
+        pos = data.tell()
+        line = _decode_line(data.readline())
+        if _END_CONNECT_RE.match(line):
+            break
+        if _CONNECT_RE.match(_strip_newline(line)) or _PARTIAL_START_RE.match(line):
+            data.seek(pos)  # Preserve the boundary of a connection missing its .EndC.
+            break
+        match = _CONNECT_NODE_RE.match(line)
+        if match:
+            package_nodes += 1
+            net = match[1].partition("::")[2]
+            if net:
+                counts[net] = counts.get(net, 0) + 1
+    return replace(
+        record, connect_line=header, activation_status=_activation_status(header),
+        connect_block_end_offset=data.tell(), ordered_net_names=tuple(counts),
+        unique_net_names=tuple(sorted(counts)), net_node_counts=tuple(sorted(counts.items())),
+        package_node_count=package_nodes, annotated_node_count=sum(counts.values()),
+    )
+
+
 def scan_spd_inventory(path: str | Path, progress_callback: ProgressCallback | None = None) -> SpdInventory:
-    """Scan an SPD file for PartialCkt blocks and RefDes links without loading bodies into memory."""
+    """Locate sections once and decode only model headers, connections and simulation settings."""
     spd_path = Path(path)
     blocks: list[PartialCktBlock] = []
     refdes_records: list[RefDesRecord] = []
-    line_no = 0
     source_signature = _source_signature(spd_path)
     file_size = source_signature[2]
     _report_progress(progress_callback, "Opening SPD file", 0, file_size)
+    sections = None
+    if file_size:
+        with spd_path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            sections = _section_offsets(data, progress_callback)
+            offsets, _ = sections
+            previous, line = 0, 1
+            for start, closing in zip(offsets.get(b".partialckt", ()), offsets.get(b".endpartialckt", ()), strict=True):
+                start_line = line + _count_lines(data, previous, start)
+                line = start_line + _count_lines(data, start, closing)
+                previous = closing
+                header, body_start = _header_lines(data, start)
+                header = [_strip_newline(text) for text in header]
+                data.seek(closing)
+                data.readline()
+                name = _parse_component_name(header[0])
+                blocks.append(PartialCktBlock(
+                    component_name=name, ext_nodes=_parse_ext_nodes(header), start_line=start_line, end_line=line,
+                    block_start_offset=start, body_start_offset=body_start, body_end_offset=closing,
+                    block_end_offset=data.tell(), header_lines=header, source_signature=source_signature,
+                ))
+                if len(blocks) <= 10:
+                    _report_progress(progress_callback, f"Found {name} at line {start_line}", 0, 0)
+            _report_progress(progress_callback, "Reading component connections", 0, 0)
+            for start in offsets.get(b".connect", ()):
+                record = _scan_connection(data, start)
+                if record is not None:
+                    refdes_records.append(record)
 
-    with spd_path.open("rb", buffering=_CHUNK_SIZE) as handle:
-        active_connect: RefDesRecord | None = None
-        active_net_counts: dict[str, int] = {}
-        active_package_nodes = 0
-        active_annotated_nodes = 0
-
-        def finish_active_connect(block_end_offset: int) -> None:
-            nonlocal active_connect, active_net_counts, active_package_nodes, active_annotated_nodes
-            assert active_connect is not None
-            active_connect = replace(
-                active_connect,
-                connect_block_end_offset=block_end_offset,
-                ordered_net_names=tuple(active_net_counts),
-                unique_net_names=tuple(sorted(active_net_counts)),
-                net_node_counts=tuple(sorted(active_net_counts.items())),
-                package_node_count=active_package_nodes,
-                annotated_node_count=active_annotated_nodes,
-            )
-            refdes_records.append(active_connect)
-            active_connect = None
-            active_net_counts = {}
-            active_package_nodes = active_annotated_nodes = 0
-
-        while True:
-            line_start = handle.tell()
-            raw_line = handle.readline()
-            if not raw_line:
-                break
-            line_no += 1
-            line_text = _decode_line(raw_line)
-
-            if active_connect is not None:
-                if (line_start == active_connect.connect_line_end_offset and line_text.lstrip().startswith("+")
-                        and not _CONNECT_NODE_RE.match(line_text)):
-                    header = active_connect.connect_line + line_text
-                    active_connect = replace(active_connect, connect_line=header, connect_line_end_offset=handle.tell(),
-                                             activation_status=_activation_status(header))
-                    continue
-                if _END_CONNECT_RE.match(_strip_newline(line_text)):
-                    finish_active_connect(line_start + len(raw_line))
-                    continue
-                node_match = _CONNECT_NODE_RE.match(line_text)
-                if node_match:
-                    active_package_nodes += 1
-                    token = node_match.group(1)
-                    net_name = token.split("::", 1)[1] if "::" in token else ""
-                    if net_name:
-                        active_annotated_nodes += 1
-                        active_net_counts[net_name] = active_net_counts.get(net_name, 0) + 1
-                # A malformed block may omit .EndC; preserve the old scanner's
-                # behavior by allowing a new .Connect or .PartialCkt to terminate the prior one.
-                if _CONNECT_RE.match(_strip_newline(line_text)) or _PARTIAL_START_RE.match(line_text):
-                    finish_active_connect(line_start)
-
-            if _PARTIAL_START_RE.match(line_text):
-                block_start_offset = line_start
-                start_line = line_no
-                header_lines = [_strip_newline(line_text)]
-                body_start_offset = handle.tell()
-                pending: tuple[int, bytes, str, int] | None = None
-
-                while True:
-                    next_start = handle.tell()
-                    next_raw = handle.readline()
-                    if not next_raw:
-                        break
-                    line_no += 1
-                    next_text = _decode_line(next_raw)
-                    if next_text.lstrip().startswith("+"):
-                        header_lines.append(_strip_newline(next_text))
-                        body_start_offset = handle.tell()
-                        continue
-                    pending = (next_start, next_raw, next_text, line_no)
-                    break
-
-                body_end_offset = body_start_offset
-                end_line = line_no
-                block_end_offset = body_start_offset
-                found_end = False
-
-                if pending is not None:
-                    current_start, current_raw, current_text, current_line = pending
-                    while True:
-                        if _END_PARTIAL_RE.match(current_text):
-                            body_end_offset = current_start
-                            end_line = current_line
-                            block_end_offset = current_start + len(current_raw)
-                            found_end = True
-                            break
-                        if _PARTIAL_START_RE.match(current_text):
-                            raise ValueError(f"Nested .PartialCkt before closing block at line {start_line}.")
-                        current_start = handle.tell()
-                        current_raw = handle.readline()
-                        if not current_raw:
-                            body_end_offset = handle.tell()
-                            block_end_offset = handle.tell()
-                            break
-                        line_no += 1
-                        current_line = line_no
-                        current_text = _decode_line(current_raw)
-
-                if not found_end:
-                    raise ValueError(f"Missing .EndPartialCkt for block at line {start_line}.")
-                component_name = _parse_component_name(header_lines[0])
-                blocks.append(
-                    PartialCktBlock(
-                        component_name=component_name,
-                        ext_nodes=_parse_ext_nodes(header_lines),
-                        start_line=start_line,
-                        end_line=end_line,
-                        block_start_offset=block_start_offset,
-                        body_start_offset=body_start_offset,
-                        body_end_offset=body_end_offset,
-                        block_end_offset=block_end_offset,
-                        header_lines=header_lines,
-                        source_signature=source_signature,
-                    )
-                )
-                _report_progress(
-                    progress_callback,
-                    f"Found {component_name} at line {start_line}",
-                    block_end_offset,
-                    file_size,
-                )
-                continue
-
-            record = _parse_connect_line(line_text, start_offset=line_start, end_offset=line_start + len(raw_line))
-            if record is not None:
-                active_connect = record
-                active_net_counts = {}
-                active_package_nodes = active_annotated_nodes = 0
-
-        if active_connect is not None:
-            finish_active_connect(spd_path.stat().st_size)
-
-    _report_progress(
-        progress_callback,
-        f"Scan complete: {len(blocks)} PartialCkt blocks, {len(refdes_records)} RefDes records",
-        file_size,
-        file_size,
-    )
-    port_meta = _scan_port_and_netlist(spd_path, blocks)
+    _report_progress(progress_callback, "Reading simulation settings", 0, 0)
+    if _source_signature(spd_path) != source_signature:
+        raise ValueError("SPD changed during scan; reload before editing.")
+    port_meta = _scan_port_and_netlist(spd_path, sections)
     if _source_signature(spd_path) != source_signature:
         raise ValueError("SPD changed during scan; reload before editing.")
     all_ground_nets = frozenset(port_meta.pop("all_ground_nets", ()))
@@ -395,7 +393,10 @@ def scan_spd_inventory(path: str | Path, progress_callback: ProgressCallback | N
         )
         for record in refdes_records
     ]
-    return SpdInventory(blocks=blocks, refdes_records=refdes_records, source_signature=source_signature, **port_meta)
+    inventory = SpdInventory(blocks=blocks, refdes_records=refdes_records, source_signature=source_signature, **port_meta)
+    _report_progress(progress_callback, f"Scan complete: {len(blocks)} PartialCkt blocks, {len(refdes_records)} RefDes records",
+                     file_size, file_size)
+    return inventory
 
 
 def read_connect_nodes(path: str | Path, record: RefDesRecord) -> list[ConnectNode]:
@@ -464,6 +465,7 @@ def validate_port_requests(
             raise ValueError("Stale or malformed .Port section metadata.")
     active_power = set(inv.power_nets if effective_power_nets is None else effective_power_nets)
     known_nets = set(inv.net_names if effective_net_names is None else effective_net_names)
+    nodes_by_instance: dict[str, dict[str, tuple[str, ...]]] = {}
     for request in requests:
         key = (request.instance, request.target_net)
         if key in existing or key in seen:
@@ -479,14 +481,23 @@ def validate_port_requests(
         record = records.get(request.instance)
         if record is None:
             raise ValueError(f"Unknown RefDes instance: {request.instance}")
-        nodes = read_connect_nodes(source_path, record)
-        target = tuple(sorted((node.token for node in nodes if node.net_name == request.target_net), key=_package_node_sort_key))
-        reference = tuple(sorted((node.token for node in nodes if node.net_name == request.reference_net), key=_package_node_sort_key))
-        bases = [_package_node_base(node.token) for node in nodes]
+        if request.instance not in nodes_by_instance:
+            by_net: dict[str, list[str]] = {}
+            seen_nodes: set[str] = set()
+            for node in read_connect_nodes(source_path, record):
+                base = _package_node_base(node.token)
+                if base in seen_nodes:
+                    raise ValueError(f"RefDes {request.instance} contains duplicate Package.Node identifiers.")
+                seen_nodes.add(base)
+                by_net.setdefault(node.net_name, []).append(node.token)
+            nodes_by_instance[request.instance] = {
+                net: tuple(sorted(tokens, key=_package_node_sort_key)) for net, tokens in by_net.items()
+            }
+        nodes = nodes_by_instance[request.instance]
+        target = nodes.get(request.target_net, ())
+        reference = nodes.get(request.reference_net, ())
         if not target or not reference:
             raise ValueError(f"RefDes {request.instance} does not map both selected NETs to Package.Node terminals.")
-        if len(set(bases)) != len(bases):
-            raise ValueError(f"RefDes {request.instance} contains duplicate Package.Node identifiers.")
         seen.add(key)
         resolved.append((request, record, target, reference))
     return sorted(resolved, key=lambda item: item[0].instance)
@@ -509,7 +520,9 @@ def _format_port_terminal(name: str, tokens: Sequence[str]) -> list[str]:
     return lines
 
 
-def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -> dict[str, object]:
+def _scan_port_and_netlist(
+    path: Path, sections=None, progress_callback: ProgressCallback | None = None, *, include_resistance: bool = True,
+) -> dict[str, object]:
     """Parse only bounded Port/NetList sections; marker lookup is mmap based."""
     if path.stat().st_size == 0:
         return {"port_section_start_offset": None, "port_section_end_offset": None,
@@ -520,68 +533,42 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                 "diff_channels": (), "diff_section_start_offset": None,
                 "diff_section_end_offset": None, "diff_insertion_offset": None,
                 "vrm_sink_records": (), "resistance": ResistanceSection(), "diff_error": ""}
-    def marker_offsets(data: mmap.mmap, marker: bytes) -> list[int]:
-        found: list[int] = []
-        pos = 0
-        while True:
-            pos = data.find(marker, pos)
-            if pos < 0:
-                return found
-            before_ok = pos == 0 or data[pos - 1] in (10, 13)
-            after = pos + len(marker)
-            after_ok = after >= len(data) or data[after] in (9, 10, 13, 32)
-            if before_ok and after_ok and not any(b.block_start_offset <= pos < b.block_end_offset for b in blocks):
-                found.append(pos)
-            pos = after
-
     with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        ports = marker_offsets(data, b".Port")
-        end_ports = marker_offsets(data, b".EndPort")
-        nets = marker_offsets(data, b".NetList")
-        end_nets = marker_offsets(data, b".EndNetList")
+        offsets, powerdc_markers = sections if sections is not None else _section_offsets(data, progress_callback)
+        _report_progress(progress_callback, "Checking simulation settings", 0, 0)
+
+        def canonical(marker: bytes) -> list[int]:
+            return [p for p in offsets.get(marker.lower(), ()) if data[p:p + len(marker)] == marker]
+
+        ports = canonical(b".Port")
+        end_ports = canonical(b".EndPort")
+        nets = canonical(b".NetList")
+        end_nets = canonical(b".EndNetList")
+        diff_starts = canonical(b".DiffChannels")
+        diff_ends = canonical(b".EndDiffChannels")
+        net_candidates = set(offsets.get(b".netlist", ())) | set(offsets.get(b".endnetlist", ()))
+        noncanonical_markers = (
+            net_candidates != set(nets + end_nets)
+            or len(ports) != len(offsets.get(b".port", ()))
+            or len(end_ports) != len(offsets.get(b".endport", ()))
+        )
+        diff_noncanonical = (
+            len(diff_starts) != len(offsets.get(b".diffchannels", ()))
+            or len(diff_ends) != len(offsets.get(b".enddiffchannels", ()))
+        )
         vrm_sink_records: list[VrmSinkRecord] = []
-        for kind, marker in (("VRM", b".VRM"), ("Sink", b".Sink")):  # byte search: ~8x cheaper than a regex pass
-            pos = 0
-            while (pos := data.find(marker, pos)) >= 0:
-                offset, pos = pos, pos + len(marker)
-                line_start = data.rfind(b"\n", 0, offset) + 1
-                indented_only = line_start == offset or data[line_start:offset].isspace()
-                if not indented_only or data[pos:pos + 1] not in (b" ", b"\t"):
-                    continue  # .SinkCurrentSource, .EndVRM, text inside other lines
-                if any(block.block_start_offset <= offset < block.block_end_offset for block in blocks):
-                    continue
-                newline = data.find(b"\n", offset)
-                line_end = len(data) if newline < 0 else newline + 1
-                line = _strip_newline(bytes(data[line_start:line_end]).decode("utf-8", errors="replace"))
+        for kind in ("VRM", "Sink"):
+            for line_start in offsets.get(b"." + kind.lower().encode(), ()):
+                data.seek(line_start)
+                line = _strip_newline(_decode_line(data.readline()))
                 properties = _header_properties(line)
                 name = next((value.strip('"') for key, value in properties if key.lower() == "name"), "")
                 if name:
                     vrm_sink_records.append(VrmSinkRecord(
                         kind=kind, name=name,
                         properties=tuple((key, value) for key, value in properties if key.lower() != "name"),
-                        line_start_offset=line_start, line_end_offset=line_end, line=line,
+                        line_start_offset=line_start, line_end_offset=data.tell(), line=line,
                     ))
-        diff_starts = marker_offsets(data, b".DiffChannels")
-        diff_ends = marker_offsets(data, b".EndDiffChannels")
-        marker_candidates: set[int] = set()
-        net_candidates: set[int] = set()
-        diff_candidates: set[int] = set()
-        powerdc_markers = []
-        sections = rb"(?im)^[ \t]*\.((?:End)?(?:Port|NetList|DiffChannels|PowerDC|Resistance))(?=[ \t\r\n]|$)"
-        for match in re.finditer(sections, data):
-            if any(block.block_start_offset <= match.start() < block.block_end_offset for block in blocks):
-                continue
-            kind = match[1].lower()
-            if kind.endswith((b"powerdc", b"resistance")):
-                powerdc_markers.append((kind.decode("ascii"), match.start()))
-            elif kind.endswith(b"diffchannels"):
-                diff_candidates.add(match.start())
-            else:
-                marker_candidates.add(match.start())
-                if kind.endswith(b"netlist"):
-                    net_candidates.add(match.start())
-        noncanonical_markers = marker_candidates != set(ports + end_ports + nets + end_nets)
-        diff_noncanonical = diff_candidates != set(diff_starts + diff_ends)
         invalid = noncanonical_markers or len(ports) != 1 or len(end_ports) != 1 or end_ports[0] <= ports[0]
         start = ports[0] if ports else None
         end_marker = end_ports[0] if end_ports else None
@@ -591,40 +578,34 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
         port_records: list[PortRecord] = []
         max_number = 0
         if not invalid:
-            port_line_end = data.find(b"\n", start)
-            cursor = end_marker if port_line_end < 0 else port_line_end + 1
-            headers: list[tuple[int, int, str, re.Match[str]]] = []
-            while cursor < end_marker:
-                next_line = data.find(b"\n", cursor, end_marker)
-                line_end = end_marker if next_line < 0 else next_line + 1
-                line = _strip_newline(bytes(data[cursor:line_end]).decode("utf-8", errors="replace"))
-                match = re.match(r"^(Port(\d+)\S*)(?:\s|$)", line, re.IGNORECASE)
-                if match:
-                    headers.append((cursor, line_end, line, match))
-                cursor = line_end
-            for index, (header_start, header_end, header, match) in enumerate(headers):
-                record_end = headers[index + 1][0] if index + 1 < len(headers) else end_marker
-                body = _normalize_newlines(bytes(data[header_end:record_end]).decode("utf-8", errors="replace"))
-                terminal: str | None = None
+            headers = list(_PORT_HEADER_RE.finditer(data, start, end_marker))
+            for index, match in enumerate(headers):
+                header_start = match.start(1)
+                data.seek(header_start)
+                header = _strip_newline(_decode_line(data.readline()))
+                header_end = data.tell()
+                record_end = headers[index + 1].start(1) if index + 1 < len(headers) else end_marker
+                body = _decode_line(data[header_end:record_end])
+                terminal = ""
                 positive_tokens: list[str] = []
-                negative_tokens: list[str] = []
+                negative_count = 0
                 for line in body.splitlines():
-                    if line.strip() and not line.lstrip().startswith(("+", "*")):
+                    line = line.lstrip()
+                    if not line or line.startswith("*"):
+                        terminal = ""
+                        continue
+                    if not line.startswith("+"):
                         record_end = None  # An unrecognized header could belong to another Port.
                         break
-                    if re.search(r"\bPositiveTerminal\b", line, re.IGNORECASE):
-                        terminal = "positive"
-                    elif re.search(r"\bNegativeTerminal\b", line, re.IGNORECASE):
-                        terminal = "negative"
-                    elif not line.lstrip().startswith("+"):
-                        terminal = None
-                    tokens = re.findall(r"\$Package\.Node\S+", line, re.IGNORECASE)
-                    if terminal == "positive":
-                        positive_tokens.extend(tokens)
-                    elif terminal == "negative":
-                        negative_tokens.extend(tokens)
-                name = match.group(1)
-                number = int(match.group(2))
+                    side = _PORT_TERMINAL_RE.match(line)
+                    if side:
+                        terminal = side[1].lower()
+                    if terminal == "positiveterminal":
+                        positive_tokens.extend(_PORT_NODE_RE.findall(line))
+                    elif terminal == "negativeterminal":
+                        negative_count += len(_PORT_NODE_RE.findall(line))
+                name = _decode_line(match[1])
+                number = int(match[2])
                 max_number = max(max_number, number)
                 instance_attr = re.search(r'GenFromCktInstance\s*=\s*"([^"]+)"', header, re.IGNORECASE)
                 component_attr = re.search(r'GenFromCktModel\s*=\s*"([^"]+)"', header, re.IGNORECASE)
@@ -643,7 +624,7 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                     component_name=component_attr.group(1) if component_attr else "",
                     enabled=_port_enabled_from_header(header),
                     positive_node_count=len(positive_tokens),
-                    negative_node_count=len(negative_tokens),
+                    negative_node_count=negative_count,
                     header_start_offset=header_start,
                     header_end_offset=header_end,
                     record_end_offset=record_end,
@@ -666,7 +647,7 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
         if net_candidates == set(nets + end_nets) and len(nets) == len(end_nets) == 1 and end_nets[0] > nets[0]:
             if not ports and not end_ports and not noncanonical_markers:
                 # Use the reserved Port location when present, otherwise the NetList boundary.
-                comments = marker_offsets(data, b"* Port description lines")
+                comments = canonical(b"* Port description lines")
                 insertion = nets[0]
                 if len(comments) == 1 and comments[0] < nets[0]:
                     comment_end = data.find(b"\n", comments[0], nets[0])
@@ -695,11 +676,10 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                 if arrow:
                     raw_net, group = _net_token_name(arrow.group(1)), _net_token_name(arrow.group(2))
                     if raw_net and selected:
-                        if raw_net not in net_names:
-                            net_names.append(raw_net)
-                        if group.lower() == "powernets" and raw_net not in power_nets:
+                        net_names.append(raw_net)
+                        if group.lower() == "powernets":
                             power_nets.append(raw_net)
-                        if group.lower() == "groundnets" and raw_net not in ground_nets:
+                        if group.lower() == "groundnets":
                             ground_nets.append(raw_net)
                 else:
                     raw_net = _net_token_name(first_token)
@@ -707,11 +687,9 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                     if group is None and raw_net.lower() in {"powernets", "groundnets"}:
                         continue
                     if group and group.lower() in {"powernets", "groundnets"} and raw_net and selected:
-                        if raw_net not in net_names:
-                            net_names.append(raw_net)
+                        net_names.append(raw_net)
                         target_group = power_nets if group.lower() == "powernets" else ground_nets
-                        if raw_net not in target_group:
-                            target_group.append(raw_net)
+                        target_group.append(raw_net)
                 if not raw_net:
                     continue
                 effective_group = group or ""
@@ -722,7 +700,7 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
                     voltage=voltage, ground_net=ground_net,
                     line_start_offset=line_start, line_end_offset=line_end, line=line,
                 ))
-                if effective_group.lower() == "groundnets" and raw_net not in all_ground_nets:
+                if effective_group.lower() == "groundnets":
                     all_ground_nets.append(raw_net)
                 if effective_group.lower() == "powernets":
                     power_net_records.append(PowerNetRecord(
@@ -758,7 +736,7 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
             if diff_error:
                 diff_channels.clear()
         elif not diff_noncanonical and not diff_starts and not diff_ends:
-            diff_comments = marker_offsets(data, b"* DiffChannel description lines")
+            diff_comments = canonical(b"* DiffChannel description lines")
             if len(diff_comments) == 1:
                 comment_nl = data.find(b"\n", diff_comments[0])
                 diff_insertion = len(data) if comment_nl < 0 else comment_nl + 1
@@ -773,14 +751,14 @@ def _scan_port_and_netlist(path: Path, blocks: Sequence[PartialCktBlock] = ()) -
         else:
             diff_error = "Ambiguous or incomplete .DiffChannels section."
         anchor = nets[0] if netlist_start is not None and not noncanonical_markers else None
-        resistance = scan_resistance(data, powerdc_markers, anchor)
+        resistance = scan_resistance(data, powerdc_markers, anchor) if include_resistance else ResistanceSection()
     return {"port_section_start_offset": start, "port_section_end_offset": end,
             "port_insertion_offset": insertion,
             "existing_port_keys": tuple(dict.fromkeys(keys)), "max_port_number": max_number,
             "port_records": tuple(port_records),
-            "ground_nets": tuple(ground_nets), "all_ground_nets": tuple(all_ground_nets),
-            "net_names": tuple(net_names),
-            "power_nets": tuple(power_nets), "power_net_records": tuple(power_net_records),
+            "ground_nets": tuple(dict.fromkeys(ground_nets)), "all_ground_nets": tuple(dict.fromkeys(all_ground_nets)),
+            "net_names": tuple(dict.fromkeys(net_names)),
+            "power_nets": tuple(dict.fromkeys(power_nets)), "power_net_records": tuple(power_net_records),
             "net_records": tuple(net_records),
             "netlist_section_start_offset": netlist_start, "netlist_section_end_offset": netlist_end,
             "diff_channels": tuple(diff_channels), "diff_error": diff_error,
@@ -799,8 +777,11 @@ def _net_attribute(line: str, key: str) -> str:
     return match.group(1) if match else ""
 
 
-def _validate_port_metadata(path: Path, inventory: SpdInventory, *, editing_ports: bool = True) -> None:
-    fresh = _scan_port_and_netlist(path, inventory.blocks)
+def _validate_port_metadata(
+    path: Path, inventory: SpdInventory, *, editing_ports: bool = True, editing_resistance: bool = False,
+    progress_callback: ProgressCallback | None = None,
+) -> None:
+    fresh = _scan_port_and_netlist(path, progress_callback=progress_callback, include_resistance=editing_resistance)
     names = [record.name for record in fresh["port_records"]]
     if editing_ports and len(names) != len(set(names)):
         raise ValueError("Duplicate Port names make Port mutation ambiguous.")
@@ -808,9 +789,11 @@ def _validate_port_metadata(path: Path, inventory: SpdInventory, *, editing_port
                  "existing_port_keys", "port_records", "max_port_number", "ground_nets", "net_names", "power_nets",
                  "power_net_records", "net_records", "netlist_section_start_offset", "netlist_section_end_offset",
                  "diff_channels", "diff_section_start_offset", "diff_section_end_offset", "diff_insertion_offset",
-                 "vrm_sink_records", "resistance", "diff_error"):
+                 "vrm_sink_records", "diff_error"):
         if getattr(inventory, name) != fresh[name]:
             raise ValueError("SPD metadata changed since scan; reload before exporting.")
+    if editing_resistance and inventory.resistance != fresh["resistance"]:
+        raise ValueError("Resistance metadata changed since scan; reload before exporting.")
 
 
 _VOLTAGE_NAME_PATTERNS = (
@@ -962,7 +945,7 @@ def _rebuild_netlist_section(
 
     # Relocate moved nets in original order into their target group buckets.
     moved_entries: dict[str, list[tuple[str, object, bool]]] = {}
-    for grp in list(group_order):
+    for grp in group_order:
         kept: list[tuple[str, object, bool]] = []
         for entry in buckets[grp]:
             if entry[0] == "net" and entry[1].net_name in group_changes:
@@ -1167,12 +1150,14 @@ def write_spd_with_replacements(
     inventory: SpdInventory | None = None,
     resistance_changes: Mapping[int, Measurement | None] | None = None,
     enable_resistance_mode: bool = False,
+    progress_callback: ProgressCallback | None = None,
 ) -> None:
     """Write a new SPD, replacing selected bodies and component identities."""
     source = Path(source_path)
     output = Path(output_path)
     _ensure_output_is_not_source(source, output)
     source_signature = _source_signature(source)
+    _report_progress(progress_callback, "Checking SPD changes", 0, 0)
     if inventory is not None and inventory.source_signature is not None and inventory.source_signature != source_signature:
         raise ValueError("SPD file or metadata changed since scan; reload before exporting.")
     if any(record.source_signature is not None and record.source_signature != source_signature
@@ -1194,21 +1179,23 @@ def write_spd_with_replacements(
     identity_names = (*renames, *renames.values(), *clones, *clones.values())
     if any(not name or any(char.isspace() for char in name) for name in identity_names):
         raise ValueError("Component names must be non-empty single tokens.")
-    effective_names = {block.component_name for block in blocks}
     if any(source not in by_name for source in renames):
         raise ValueError("Unknown component rename source.")
-    rename_targets = set(renames.values())
-    renamed_current_names = {
-        block.component_name
-        for block in blocks
-        if (block.source_component_name or block.component_name) in renames
+    rename_targets = {name.casefold() for name in renames.values()}
+    untouched = {
+        block.component_name.casefold()
+        for block in originals
+        if (block.source_component_name or block.component_name) not in renames
     }
-    collision = any(target in effective_names - renamed_current_names for target in rename_targets)
-    if len(rename_targets) != len(renames) or collision:
+    if len(rename_targets) != len(renames) or rename_targets & untouched:
         raise ValueError("Component rename collision.")
-    if rename_targets & set(clones):
+    clone_targets = {name.casefold() for name in clones}
+    if len(clone_targets) != len(clones) or rename_targets & clone_targets:
         raise ValueError("Component clone/rename collision.")
-    part_entries = _find_part_entries(source_path, set(clones.values()) | set(renames))
+    part_entries = _find_part_entries(source, {name.casefold() for name in identity_names}, progress_callback)
+    remaining_parts = part_entries.keys() - {name.casefold() for name in renames}
+    if rename_targets & remaining_parts or clone_targets & part_entries.keys():
+        raise ValueError("Component name collision with an existing .Part definition.")
     insertions: dict[int, list[str]] = {}
     for new_name, source_name in clones.items():
         source_block = by_name.get(source_name)
@@ -1216,7 +1203,7 @@ def write_spd_with_replacements(
             raise ValueError(f"Unknown clone source: {source_name}")
         if new_name.casefold() in reserved_names or synthetic.get(new_name, source_name) != source_name:
             raise ValueError(f"Component already exists: {new_name}")
-        part = part_entries.get(source_name)
+        part = part_entries.get(source_name.casefold())
         if part is None:
             raise ValueError(f"Clone source lacks a .Part definition: {source_name}")
         _, part_end, part_lines = part
@@ -1240,7 +1227,7 @@ def write_spd_with_replacements(
 
     # Part definitions (including + continuation lines) are edited in-place.
     for old_name, new_name in renames.items():
-        part = part_entries.get(old_name)
+        part = part_entries.get(old_name.casefold())
         if part is None:
             continue
         start, end, lines = part
@@ -1257,11 +1244,11 @@ def write_spd_with_replacements(
     grp_changes = dict(channel_group_changes or {})
     diff_list = None if diff_channels is None else tuple(diff_channels)
     inv = inventory
-    if inv is None and (port_requests or deletion_names or enabled_changes or dc_list or vrm_list
-                        or resistance_changes or enable_resistance_mode
-                        or act_changes or grp_changes or diff_list is not None
-                        or refdes_component_changes or renames):
-        inv = scan_spd_inventory(source)
+    needs_sections = bool(port_requests or deletion_names or enabled_changes or dc_list or vrm_list
+                          or resistance_changes or enable_resistance_mode or act_changes or grp_changes
+                          or diff_list is not None or refdes_component_changes or renames)
+    if inv is None and needs_sections:
+        inv = scan_spd_inventory(source, progress_callback)
     changed_components = {}
     if refdes_component_changes or refdes_activation_status_changes or renames:
         component_changes = refdes_component_changes or {}
@@ -1285,11 +1272,15 @@ def write_spd_with_replacements(
                 record.connect_line_end_offset,
             )
 
-    if inv is not None:
-        _validate_port_metadata(source, inv, editing_ports=bool(
-            port_requests or deletion_names or enabled_changes or changed_components
-        ))
+    if inv is not None and needs_sections:
+        editing_ports = bool(port_requests or deletion_names or enabled_changes or changed_components)
+        if inventory is not None:
+            _validate_port_metadata(source, inv, editing_ports=editing_ports,
+                                    editing_resistance=bool(resistance_changes or enable_resistance_mode),
+                                    progress_callback=progress_callback)
         records = {record.name: record for record in inv.port_records}
+        if editing_ports and len(records) != len(inv.port_records):
+            raise ValueError("Duplicate Port names make Port mutation ambiguous.")
         unknown = (deletion_names | set(enabled_changes)) - set(records)
         if unknown:
             raise ValueError(f"Unknown Port: {', '.join(sorted(unknown))}")
@@ -1513,6 +1504,7 @@ def write_spd_with_replacements(
 
     if resistance_changes or enable_resistance_mode:
         assert inv is not None
+        _report_progress(progress_callback, "Preparing resistance measurements", 0, 0)
         for start, end, text in build_resistance_edits(source, inv, resistance_changes or {}, enable_resistance_mode):
             if start == end:
                 insertions.setdefault(start, []).append(text)
@@ -1539,6 +1531,7 @@ def write_spd_with_replacements(
 
     temporary_path: Path | None = None
     try:
+        _report_progress(progress_callback, "Writing new SPD", 0, source_signature[2])
         with source.open("rb", buffering=_CHUNK_SIZE) as src, NamedTemporaryFile(
             mode="wb", buffering=_CHUNK_SIZE, dir=output.parent, prefix=f".{output.name}.", suffix=".tmp", delete=False
         ) as dst:
@@ -1547,19 +1540,23 @@ def write_spd_with_replacements(
             pending_cr = False
             for start_offset in sorted(replacement_by_offset):
                 replacement, end_offset = replacement_by_offset[start_offset]
-                pending_cr = _copy_range(src, dst, cursor, start_offset, pending_cr)
+                pending_cr = _copy_range(src, dst, cursor, start_offset, pending_cr,
+                                         progress_callback=progress_callback, total=source_signature[2])
                 if pending_cr:
                     dst.write(b"\n")
                     pending_cr = False
                 dst.write(replacement.encode("utf-8"))
                 cursor = end_offset
-            pending_cr = _copy_range(src, dst, cursor, None, pending_cr)
+            pending_cr = _copy_range(src, dst, cursor, None, pending_cr,
+                                     progress_callback=progress_callback, total=source_signature[2])
             if pending_cr:
                 dst.write(b"\n")
+            _report_progress(progress_callback, "Finalizing new SPD", 0, 0)
             dst.flush()
             os.fsync(dst.fileno())
         if _source_signature(source) != source_signature:
             raise ValueError("SPD changed during export; reload before exporting.")
+        _ensure_output_is_not_source(source, output)
         os.replace(temporary_path, output)
     finally:
         if temporary_path is not None:
@@ -1578,7 +1575,10 @@ def _ensure_output_is_not_source(source: Path, output: Path) -> None:
         raise ValueError("Output path must differ from the source SPD path; writing would destroy the source.")
 
 
-def _copy_range(src, dst, start: int, end: int | None, pending_cr: bool) -> bool:
+def _copy_range(
+    src, dst, start: int, end: int | None, pending_cr: bool, *,
+    progress_callback: ProgressCallback | None = None, total: int = 0,
+) -> bool:
     """Copy [start, end) (or to EOF when end is None), LF-normalizing while streaming."""
     src.seek(start)
     remaining = None if end is None else end - start
@@ -1593,10 +1593,15 @@ def _copy_range(src, dst, start: int, end: int | None, pending_cr: bool) -> bool
             remaining -= len(chunk)
         normalized, pending_cr = _normalize_chunk(chunk, pending_cr)
         dst.write(normalized)
+        if progress_callback and start // _SCAN_WINDOW != (start + len(chunk)) // _SCAN_WINDOW:
+            progress_callback("Writing new SPD", start + len(chunk), total)
+        start += len(chunk)
     return pending_cr
 
 
 def _normalize_chunk(chunk: bytes, pending_cr: bool) -> tuple[bytes, bool]:
+    if not pending_cr and b"\r" not in chunk:
+        return chunk, False
     prefix = b""
     if pending_cr:
         if chunk[:1] == b"\n":
@@ -1637,38 +1642,25 @@ def _rename_part_lines(lines: Sequence[str], name: str) -> str:
     return "\n".join([f".Part {name}{match.group(2)}", *lines[1:]]) + "\n"
 
 
-def _find_part_entries(path: str | Path, names: set[str]) -> dict[str, tuple[int, int, list[str]]]:
-    """Collect requested .Part entries in one streaming pass."""
+def _find_part_entries(
+    path: Path, names: set[str], progress_callback: ProgressCallback | None,
+) -> dict[str, tuple[int, int, list[str]]]:
+    """Index only component definitions outside model bodies, keyed by folded name."""
     found: dict[str, tuple[int, int, list[str]]] = {}
-    if not names:
+    if not names or not path.stat().st_size:
         return found
-    with Path(path).open("rb") as handle:
-        while True:
-            start = handle.tell()
-            raw = handle.readline()
-            if not raw:
-                break
-            line = _strip_newline(_decode_line(raw))
-            match = _PART_RE.match(line)
-            if not match or match.group(1) not in names:
+    pattern = re.compile(rb"(\.(?:Part|(?:End)?PartialCkt))(?=[ \t\r\n]|$)", re.IGNORECASE)
+    with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        offsets, _ = _section_offsets(data, progress_callback, pattern=pattern)
+        for start in offsets.get(b".part", ()):
+            lines, end = _header_lines(data, start)
+            match = _PART_RE.match(lines[0])
+            if not match or match[1].casefold() not in names:
                 continue
-            part_name = match.group(1)
-            lines = [line]
-            end = handle.tell()
-            while True:
-                cont_start = handle.tell()
-                cont_raw = handle.readline()
-                if not cont_raw:
-                    end = handle.tell()
-                    break
-                cont = _strip_newline(_decode_line(cont_raw))
-                if not cont.lstrip().startswith("+"):
-                    end = cont_start
-                    handle.seek(cont_start)
-                    break
-                lines.append(cont)
-                end = handle.tell()
-            found[part_name] = (start, end, lines)
+            key = match[1].casefold()
+            if key in found:
+                raise ValueError(f"Duplicate .Part definitions for {match[1]}.")
+            found[key] = (start, end, [_strip_newline(line) for line in lines])
     return found
 
 
@@ -1679,7 +1671,7 @@ def _parse_ext_nodes(header_lines: Sequence[str]) -> list[str]:
     ext_text = [match.group(2)]
     for continuation in header_lines[1:]:
         stripped = continuation.lstrip()
-        ext_text.append(stripped[1:] if stripped.startswith("+") else stripped)
+        ext_text.append(stripped.removeprefix("+"))
     return [token for token in " ".join(ext_text).split() if token]
 
 
@@ -1753,35 +1745,44 @@ def _usage_fields(text: str) -> list[re.Match[str]]:
     return [match for match in _PROPERTY_RE.finditer(text) if match[1].lower() == "usage"]
 
 
+# Cadence can add bit 9 on save without changing the existing activation triplet.
+_USAGE_AUTO_FLAG = 1 << 9
+_ACTIVATION_BITS = {"Automatic": 0, "Enabled": 0b1000, "Disabled": 0b111000}
+
+
+def _known_usage(text: str) -> int | None:
+    if re.fullmatch(r"0[bB][01]{1,32}", text):
+        flags = int(text, 2)
+        if (flags & ~_USAGE_AUTO_FLAG) in _ACTIVATION_BITS.values():
+            return flags
+    return None
+
+
 def _replace_connect_activation_status(line: str, activation_status: str) -> str:
-    usage = _usage_for_activation_status(activation_status)
+    if activation_status not in _ACTIVATION_BITS:
+        raise ValueError(f"Unknown activation status: {activation_status}")
+    bits = _ACTIVATION_BITS[activation_status]
     fields = _usage_fields(line)
     if len(fields) > 1:
         raise ValueError("Duplicate Usage properties in .Connect header.")
     if fields:
         field = fields[0]
-        if usage is not None:
-            return line[:field.start(2)] + usage + line[field.end(2):]
+        original = _known_usage(field[2])
+        if original is None:
+            raise ValueError(f"Cannot safely change unsupported .Connect Usage: {field[2]}.")
+        bits |= original & _USAGE_AUTO_FLAG
+        if bits:
+            return line[:field.start(2)] + bin(bits) + line[field.end(2):]
         before, after = line[:field.start()].rstrip(" \t"), line[field.end():]
         if before.rpartition("\n")[2].strip() == "+" and not after.partition("\n")[0].strip():
             return before[:before.rfind("\n") + 1] + after.partition("\n")[2]
         return before + after
-    if usage is None:
+    if not bits:
         return line
     match = re.match(r"^(\.Connect\s+\S+\s+\S+)(.*)$", line, re.IGNORECASE | re.DOTALL)
     if not match:
         raise ValueError(f"Invalid .Connect line: {_strip_newline(line)}")
-    return f"{match.group(1)} Usage = {usage}{match.group(2)}"
-
-
-def _usage_for_activation_status(activation_status: str) -> str | None:
-    if activation_status == "Automatic":
-        return None
-    if activation_status == "Enabled":
-        return "0b1000"
-    if activation_status == "Disabled":
-        return "0b111000"
-    raise ValueError(f"Unknown activation status: {activation_status}")
+    return f"{match.group(1)} Usage = {bin(bits)}{match.group(2)}"
 
 
 def _activation_status(attributes: str) -> str:
@@ -1790,12 +1791,10 @@ def _activation_status(attributes: str) -> str:
         return "Automatic"
     if len(fields) > 1:
         return "Unknown"
-    usage = fields[0][2]
-    if usage == "0b1000":
-        return "Enabled"
-    if usage == "0b111000":
-        return "Disabled"
-    return "Unknown"
+    flags = _known_usage(fields[0][2])
+    if flags is None:
+        return "Unknown"
+    return next(status for status, bits in _ACTIVATION_BITS.items() if bits == flags & ~_USAGE_AUTO_FLAG)
 
 
 def _decode_line(raw_line: bytes) -> str:

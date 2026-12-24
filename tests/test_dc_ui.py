@@ -111,6 +111,20 @@ def test_dc_sorting_keeps_filter_and_selection_on_matching_rows(tmp_path: Path) 
     assert orders[(0, Qt.SortOrder.DescendingOrder)] == list(reversed(orders[(0, Qt.SortOrder.AscendingOrder)]))
 
 
+def test_dc_refresh_and_filter_batch_selection_changes(tmp_path: Path) -> None:
+    window = _dc_window(tmp_path)
+    window.dc_table.selectAll()
+    signals = []
+    window.dc_table.itemSelectionChanged.connect(lambda: signals.append(True))
+    window._populate_dc_table()
+    assert len(window._selected_dc_nets()) == 5
+    window.dc_net_filter.setText("TRIP0")
+    assert window._selected_dc_nets(include_hidden=True) == ["ADC_VDDI_TRIP0/0", "ADC_VDDI_TRIP0/1"]
+    assert "2 selected" in window.dc_summary.text()
+    assert len(signals) <= 2
+    window.close()
+
+
 def test_dc_auto_fill_reads_voltage_from_net_names_and_skips_unchanged_rows(tmp_path: Path) -> None:
     window = _dc_window(tmp_path)
     window.dc_table.selectAll()
@@ -223,5 +237,6 @@ def test_dc_workspace_end_to_end_export_and_reload(tmp_path: Path) -> None:
         time.sleep(0.005)
     assert not window.dc_settings
     assert window.dc_net_filter.text() == ""
+    assert not window._selected_dc_nets(include_hidden=True)
     assert _row_texts(window, "VDD18_IO/1") == ["VDD18_IO/1", "Yes", "DGND", "1.8", "Existing"]
     window.close()

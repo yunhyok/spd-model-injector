@@ -3,7 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from spd_model_injector.core.resistance import Measurement, Terminal
+from spd_model_injector.core import spd
+from spd_model_injector.core.resistance import (
+    Measurement,
+    Terminal,
+    build_resistance_edits,
+)
 from spd_model_injector.core.spd import (
     DcSetting,
     PortRequest,
@@ -100,6 +105,31 @@ def test_rewire_select_pins_and_clear_limit_without_affecting_neighbors(tmp_path
     write_spd_with_replacements(source, out, [], {}, resistance_changes={1: changed})
     assert scan_spd_inventory(out).resistance.records[1].value == changed
     assert "MaxResistance" not in out.read_text() and FIRST in out.read_text()
+
+
+def test_repeated_terminal_lookups_reuse_only_the_current_operation(tmp_path, monkeypatch):
+    source = _write(tmp_path / "source.spd", BOARD)
+    inv = scan_spd_inventory(source)
+    reads = []
+    read = spd.read_connect_nodes
+
+    def counted(path, record):
+        reads.append(record.refdes_name)
+        return read(path, record)
+
+    monkeypatch.setattr(spd, "read_connect_nodes", counted)
+    changes = {i: replace(NEW, name=f"Batch {i}", positive=Terminal("U1", "+3_3V", ("A1" if i % 2 else "A2",)))
+               for i in range(2, 102)}
+    assert build_resistance_edits(source, inv, changes, validate_only=True) == []
+    assert reads == ["U1"]
+    edits = build_resistance_edits(source, inv, changes)
+    assert reads == ["U1", "U1"]
+    assert len(edits) == 1 and edits[0][2].count(".EndResistance") == 100
+    assert edits[0][2].count("CircuitPinName = A1") == edits[0][2].count("CircuitPinName = A2") == 50
+    changes[102] = replace(NEW, positive=Terminal("U1", "+3_3V", ("A3",)))
+    with pytest.raises(ValueError, match="Missing or duplicate pins"):
+        build_resistance_edits(source, inv, changes, validate_only=True)
+    assert reads == ["U1", "U1", "U1"]
 
 
 def test_manual_nodes_are_preserved_when_editing_properties(tmp_path):

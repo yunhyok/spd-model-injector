@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QSplitter, QStyle, QStyleOptionViewItem
 from openpyxl import load_workbook
 
-from spd_model_injector.core.spd import DiffChannelRecord, scan_spd_inventory
+from spd_model_injector.core.spd import DiffChannelRecord, PortRequest, scan_spd_inventory
 from spd_model_injector.ui.main_window import MainWindow
 from spd_model_injector.ui.workers import ExportWorker
 
@@ -91,6 +91,61 @@ def test_pending_dc_activation_matches_channel_tree_ports_and_revert(tmp_path, m
     window.clear_dc_settings()
     assert not window._effective_channel_active("VDD_1")
     assert window._channel_net_items["VDD_1"].checkState(0) == Qt.CheckState.Unchecked
+    window.close()
+
+
+def test_channel_edits_preserve_pending_dc_and_port_dependencies(tmp_path, monkeypatch):
+    _, window, _ = _load_window(tmp_path)
+    warnings = []
+    monkeypatch.setattr("spd_model_injector.ui.main_window.QMessageBox.warning", lambda *a: warnings.append(a[2]))
+    window._queue_dc_settings(["VDD_1"], lambda _: 1.65)
+    window.move_channels_to_group(["VDD_1"], "")
+    window.set_channels_active(["DGND"], False)
+    assert len(warnings) == 2 and all("DC settings" in warning for warning in warnings)
+    assert window.dc_settings["VDD_1"].ground_net == "DGND"
+    assert window._effective_channel_group("VDD_1") == "PowerNets"
+    for name in ("DGND", "VDD_1"):
+        assert window._effective_channel_active(name)
+        assert window._channel_net_items[name].checkState(0) == Qt.CheckState.Checked
+    window.clear_dc_settings()
+    window.move_channels_to_group(["SIG_A"], "PowerNets")
+    window.set_channels_active(["SIG_A"], True)
+    window.pending_port_requests.append(PortRequest("C1", "SIG_A", "DGND"))
+    window.revert_channel_changes()
+    assert "Ports" in warnings[-1] and "SIG_A" in window._effective_power_nets()
+    window.clear_pending_ports()
+    window.revert_channel_changes()
+    assert not window._has_channel_changes()
+    window.close()
+
+
+def test_dc_edit_keeps_port_candidates_until_a_required_net_changes(tmp_path):
+    _, window, _ = _load_window(tmp_path, _BOARD.replace("!!1::SIG_A", "!!1::VDD_2"))
+    window.power_net_list.item(0).setCheckState(Qt.CheckState.Checked)
+    window.port_refdes_table.expandAll()
+    candidate = window.port_refdes_table.topLevelItem(0).child(0)
+    window.port_refdes_table.setCurrentItem(candidate)
+    window._queue_dc_settings(["VDD_1"], lambda _: 1.65)
+    assert window._selected_port_refdes_names() == ["C1"]
+    assert window.generate_port_action.isEnabled()
+    assert window.port_refdes_table.topLevelItem(0).isExpanded()
+    window.set_channels_active(["VDD_2"], False)
+    assert not window.generate_port_action.isEnabled()
+    assert window.port_refdes_table.topLevelItemCount() == 0
+    window.close()
+
+
+def test_port_readiness_uses_effective_dgnd_without_rebuilding_active_nets(tmp_path, monkeypatch):
+    _, window, _ = _load_window(tmp_path)
+    window.set_channels_active(["VDD_1"], True)
+    calls = []
+    monkeypatch.setattr(window, "_effective_active_net_names", lambda: calls.append(True) or ("DGND",))
+    for row in range(window.power_net_list.count()):
+        window.power_net_list.item(row).setCheckState(Qt.CheckState.Checked)
+    window._update_generate_port_state()
+    assert window._auto_reference_net() == "DGND" and not calls
+    window.channel_activation_changes["DGND"] = False
+    assert window._auto_reference_net() is None
     window.close()
 
 

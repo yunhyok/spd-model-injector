@@ -124,6 +124,20 @@ def test_vrm_sink_filter_and_multi_select_apply_queue_visible_rows_only(tmp_path
     assert not window.vrm_sink_export_button.isEnabled()
 
 
+def test_vrm_sink_refresh_and_filter_batch_selection_changes(tmp_path: Path) -> None:
+    window = _window(tmp_path)
+    window.vrm_sink_table.selectAll()
+    signals = []
+    window.vrm_sink_table.itemSelectionChanged.connect(lambda: signals.append(True))
+    window._populate_vrm_sink_table()
+    assert len(window._selected_vrm_sink_keys()) == 5
+    window.vrm_sink_filter.setText("PCIE")
+    assert len(window._selected_vrm_sink_keys(include_hidden=True)) == 2
+    assert "2 selected" in window.vrm_sink_summary.text()
+    assert len(signals) <= 2
+    window.close()
+
+
 def test_vrm_sink_apply_drops_pending_values_identical_to_the_file(tmp_path: Path) -> None:
     window = _window(tmp_path)
     window.vrm_sink_table.selectRow(_row_of(window, "VRM_LGA_ADC_VDD_CPU/0_DGND"))
@@ -253,5 +267,6 @@ def test_vrm_sink_workspace_end_to_end_export_and_reload(tmp_path: Path) -> None
     _spin(app, window)
     assert not window.vrm_sink_settings
     assert window.vrm_sink_filter.text() == ""
+    assert not window._selected_vrm_sink_keys(include_hidden=True)
     assert _row_texts(window, "SINK_SITE0_VDD_A/0_DGND") == ["Sink", "SINK_SITE0_VDD_A/0_DGND", "0.85", "", "", "3", "2", "2", "1", ""]
     window.close()

@@ -105,6 +105,33 @@ def test_activation_only_ignores_incompatible_layers(tmp_path):
     assert summary == ["Matched 4 NETs.", "Changed activation for 1 NETs."]
 
 
+def test_activation_skips_group_color_declarations(tmp_path):
+    source = _board(tmp_path / "source.spd", nets="VDD -> PowerNets::Unselected\n")
+    target = _board(tmp_path / "target.spd", nets=(
+        "PowerNets Color = RED\nGroundNets Color = BLUE\nVDD -> PowerNets\n"
+    ))
+    edits, summary = build_structure_edits(source, target, copy_stackup=False, copy_activation=True)
+    assert [text for _, _, text in edits] == ["VDD -> PowerNets::Unselected\n"]
+    assert "Matched 1 NETs." in summary
+
+
+def test_activation_rejects_flags_on_both_sides_of_group_arrow(tmp_path):
+    source = _board(tmp_path / "source.spd", nets="VDD -> PowerNets\n")
+    target = _board(tmp_path / "target.spd", nets="VDD::Unselected -> PowerNets::Unselected\n")
+    with pytest.raises(ValueError, match="activation flags"):
+        build_structure_edits(source, target, copy_stackup=False, copy_activation=True)
+
+
+def test_settings_ignore_section_markers_inside_partialckt(tmp_path):
+    embedded = ".PartialCkt CAP ExtNode = 1 2\n.NetList\nOTHER\n.EndNetList\n.Material\n.EndMaterial\n.EndPartialCkt\n"
+    source = _board(tmp_path / "source.spd", header=embedded, nets=_NETS.replace("SIG::Unselected", "SIG"))
+    target = _board(tmp_path / "target.spd", header=embedded)
+    edits, _ = build_structure_edits(source, target, copy_stackup=True, copy_activation=True)
+    (start, end, text), = edits
+    assert len(embedded) < start < end
+    assert text == "\tSIG||DropShape Color = RED\n"
+
+
 def test_rejects_material_only_available_from_a_different_external_file(tmp_path):
     source = _board(tmp_path / "source.spd", materials="", header='.MaterialFileName "C:/cadence/A.cmx"\n')
     target = _board(tmp_path / "target.spd", materials="", header='.MaterialFileName "C:/cadence/B.cmx"\n')

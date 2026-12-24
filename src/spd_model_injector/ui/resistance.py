@@ -4,7 +4,15 @@ import re
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QItemSelection,
+    QItemSelectionModel,
+    QModelIndex,
+    QSignalBlocker,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -20,8 +28,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMessageBox,
     QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
 )
 
@@ -32,8 +39,31 @@ from spd_model_injector.core.resistance import (
     build_resistance_edits,
     terminal_nodes,
 )
-from spd_model_injector.core.spd import SpdInventory
-from spd_model_injector.ui.theme import NumericAwareItem, section_title
+from spd_model_injector.core.spd import SpdInventory, is_number
+from spd_model_injector.ui.theme import section_title
+
+
+def _restore_selection(view: QAbstractItemView, rows, selected) -> None:
+    if not selected:
+        return
+    # Submit contiguous ranges once. Selecting individual rows is quadratic in Qt.
+    model = view.model()
+    ranges = QItemSelection()
+    start = None
+    for row in range(len(rows) + 1):
+        if row < len(rows) and rows[row] in selected:
+            if start is None:
+                start = row
+        elif start is not None:
+            ranges.select(model.index(start, 0), model.index(row - 1, 0))
+            start = None
+    if ranges:
+        selection = view.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag
+        selection.select(ranges, flags.Select | flags.Rows)
+        first = ranges.first().topLeft()
+        selection.setCurrentIndex(first, flags.NoUpdate)
+        view.scrollTo(first)
 
 
 class TerminalEditor:
@@ -104,21 +134,20 @@ class TerminalEditor:
         pins = QListWidget()
         pins.setAccessibleName("Available pins on this NET")
         pins.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
-        pins.addItems([node.pin for node in nodes])
-        wanted = set(terminal.pins)
-        for row, node in enumerate(nodes):
-            pins.item(row).setSelected(node.pin in wanted)
+        names = [node.pin for node in nodes]
+        pins.addItems(names)
+        _restore_selection(pins, names, set(terminal.pins))
         layout.addWidget(pins)
         count = QLabel()
         layout.addWidget(count)
 
         def filter_pins(text):
             needle = text.casefold()
-            for row, node in enumerate(nodes):
-                pins.item(row).setHidden(needle not in node.pin.casefold())
+            for row, name in enumerate(names):
+                pins.item(row).setHidden(needle not in name.casefold())
 
         def update_count():
-            total = len(pins.selectionModel().selectedIndexes())
+            total = sum(span.height() for span in pins.selectionModel().selection())
             count.setText(f"{total} of {len(nodes)} selected" if total else f"Using all {len(nodes)} pins")
 
         search.textChanged.connect(filter_pins)
@@ -130,7 +159,8 @@ class TerminalEditor:
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec():
-            self.pins.setText(", ".join(node.pin for row, node in enumerate(nodes) if pins.item(row).isSelected()))
+            selected = sorted(index.row() for index in pins.selectionModel().selectedIndexes())
+            self.pins.setText(", ".join(names[row] for row in selected))
         dialog.deleteLater()
 
 
@@ -252,6 +282,88 @@ class MeasurementDialog(QDialog):
         super().accept()
 
 
+class _MeasurementModel(QAbstractTableModel):
+    """Only visible rows need Qt indexes. Source indexes also identify duplicate names."""
+
+    headers = ("Status", "Resistance Name", "Type", "Model", "DC-R Spec (Ω)", "Enabled",
+               "Short VRM", "Other Component", "Positive (+)", "Negative (−)")
+
+    def __init__(self, tab: ResistanceTab) -> None:
+        super().__init__(tab)
+        self.tab = tab
+        self.rows: list[int] = []
+        self.order: list[int] = []
+        self.search_text: dict[int, str] = {}
+        self.sort_column = -1
+        self.descending = False
+
+    def rowCount(self, parent: QModelIndex | None = None) -> int:
+        return 0 if parent is not None and parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent: QModelIndex | None = None) -> int:
+        return 0 if parent is not None and parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self.headers[section]
+        return super().headerData(section, orientation, role)
+
+    def _cells(self, index: int) -> tuple[str, ...]:
+        value = self.tab.value(index)
+        status = ""
+        if index in self.tab.changes:
+            status = ("Delete" if self.tab.changes[index] is None else
+                      "Added" if index >= len(self.tab.inventory.resistance.records) else "Edited")
+        return (status, value.name, value.mode, MODELS.get(value.model, f"Original ({value.model})"),
+                value.max_resistance, "Yes" if value.enabled else "No", "Yes" if value.short_vrm else "No",
+                "Yes" if value.other_ckt else "No", _label(value.positive), _label(value.negative))
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        source = self.rows[index.row()]
+        if role == Qt.ItemDataRole.UserRole:
+            return source
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return self._cells(source)[index.column()]
+        if role == Qt.ItemDataRole.ForegroundRole and index.column() == 0:
+            return QColor("#ffada5" if self._cells(source)[0] == "Delete" else "#8fc1ff")
+        return None
+
+    def sort(self, column, order=Qt.SortOrder.AscendingOrder):
+        descending = order == Qt.SortOrder.DescendingOrder
+        if (column, descending) == (self.sort_column, self.descending):
+            return
+        self.sort_column = column
+        self.descending = descending
+        self.tab._refresh(set(self.tab.selected()))
+
+    def _sort_key(self, index):
+        text = self._cells(index)[self.sort_column]
+        if self.sort_column == 4:
+            return (1, float(text)) if is_number(text) else (2 if text else 0, text)
+        return text
+
+    def rebuild(self) -> None:
+        count = len(self.tab.inventory.resistance.records)
+        self.order = [*range(count), *(i for i in self.tab.changes if i >= count)]
+        self.search_text.clear()
+        if self.sort_column >= 0:
+            self.order.sort(key=self._sort_key, reverse=self.descending)
+
+    def filter(self, needle: str) -> None:
+        rows = self.order
+        if needle:
+            if not self.search_text:
+                for i in rows:
+                    cells = self._cells(i)
+                    self.search_text[i] = "\0".join(cells[1:4] + cells[8:]).casefold()
+            rows = [i for i in rows if needle in self.search_text[i]]
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+
 class ResistanceTab(QFrame):
     export_requested = Signal()
 
@@ -281,22 +393,24 @@ class ResistanceTab(QFrame):
         search_bar.addWidget(self.search, 1)
         search_bar.addWidget(self.summary)
         layout.addLayout(search_bar)
-        headers = ("Status", "Resistance Name", "Type", "Model", "DC-R Spec (Ω)", "Enabled",
-                   "Short VRM", "Other Component", "Positive (+)", "Negative (−)")
-        self.table = QTableWidget(0, len(headers))
+        self.table = QTableView()
+        self.model = _MeasurementModel(self)
+        self.table.setModel(self.model)
         self.table.setObjectName("resistance_table")
         self.table.setAccessibleName("Resistance measurements")
-        self.table.setHorizontalHeaderLabels(headers)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
-        self.table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        header = self.table.horizontalHeader()
+        # A shared selection makes the header inspect every selected cell on each repaint.
+        header.setSelectionModel(QItemSelectionModel(self.model, header))
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         for col, width in enumerate((86, 280, 76, 160, 124, 82, 94, 150, 220, 220)):
             self.table.setColumnWidth(col, width)
-        self.table.itemSelectionChanged.connect(self._update_state)
-        self.table.cellDoubleClicked.connect(self.edit_selected)
+        self.table.selectionModel().selectionChanged.connect(self._update_state)
+        self.table.doubleClicked.connect(self.edit_selected)
         layout.addWidget(self.table, 1)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
@@ -320,6 +434,7 @@ class ResistanceTab(QFrame):
         self.export_button.clicked.connect(self.export_requested)
         actions.addWidget(self.export_button)
         layout.addLayout(actions)
+        self.table.setSortingEnabled(True)
         self.clear()
 
     @property
@@ -350,57 +465,23 @@ class ResistanceTab(QFrame):
         return self.changes.get(index) or self.inventory.resistance.records[index].value
 
     def selected(self) -> list[int]:
-        return [i.data(Qt.ItemDataRole.UserRole) for i in self.table.selectionModel().selectedRows()
-                if not self.table.isRowHidden(i.row())]
+        return [index for span in self.table.selectionModel().selection()
+                for index in self.model.rows[span.top():span.bottom() + 1]]
 
     def _refresh(self, selected=()) -> None:
-        records = self.inventory.resistance.records
-        indexes = [*range(len(records)), *(i for i in self.changes if i >= len(records))]
-        with QSignalBlocker(self.table):
-            self.table.setSortingEnabled(False)
-            self.table.clearContents()
-            self.table.setRowCount(len(indexes))
-            for row, index in enumerate(indexes):
-                value = self.value(index)
-                status = ""
-                if index in self.changes:
-                    status = "Delete" if self.changes[index] is None else "Added" if index >= len(records) else "Edited"
-                data = (status, value.name, value.mode, MODELS.get(value.model, f"Original ({value.model})"),
-                        value.max_resistance, "Yes" if value.enabled else "No", "Yes" if value.short_vrm else "No",
-                        "Yes" if value.other_ckt else "No", _label(value.positive), _label(value.negative))
-                for col, text in enumerate(data):
-                    item = NumericAwareItem(text) if col == 4 else QTableWidgetItem(text)
-                    item.setToolTip(text)
-                    if col == 0:
-                        item.setData(Qt.ItemDataRole.UserRole, index)
-                        item.setForeground(QColor("#ffada5" if status == "Delete" else "#8fc1ff"))
-                    self.table.setItem(row, col, item)
-            self.table.setSortingEnabled(True)
-            self._filter()
-            selection = self.table.selectionModel()
-            flags = QItemSelectionModel.SelectionFlag
-            for row in range(self.table.rowCount()):
-                if self.table.item(row, 0).data(Qt.ItemDataRole.UserRole) in selected and not self.table.isRowHidden(row):
-                    selection.select(self.table.model().index(row, 0), flags.Select | flags.Rows)
-            if selection.hasSelection():
-                self.table.scrollTo(selection.selectedRows()[0])
-        self._update_state()
+        self.model.rebuild()
+        self._filter()
+        _restore_selection(self.table, self.model.rows, selected)
 
     def _filter(self) -> None:
-        needle = self.search.text().strip().casefold()
-        with QSignalBlocker(self.table):
-            self.table.clearSelection()
-            for row in range(self.table.rowCount()):
-                self.table.setRowHidden(row, bool(needle) and not any(
-                    needle in self.table.item(row, col).text().casefold() for col in (1, 2, 3, 8, 9)
-                ))
+        self.model.filter(self.search.text().strip().casefold())
         self._update_state()
 
     def _update_state(self) -> None:
         section = self.inventory.resistance
         selected = self.selected()
-        visible = sum(not self.table.isRowHidden(i) for i in range(self.table.rowCount()))
-        self.summary.setText(f"{visible}/{self.table.rowCount()} shown · {len(selected)} selected · {len(self.changes)} pending")
+        visible = self.model.rowCount()
+        self.summary.setText(f"{visible}/{len(self.model.order)} shown · {len(selected)} selected · {len(self.changes)} pending")
         can_edit = bool(selected) and all(i not in self.changes or self.changes[i] is not None for i in selected)
         can_add = self.path is not None and section.insertion is not None and any(
             r.net_names for r in self.inventory.refdes_records
@@ -415,7 +496,7 @@ class ResistanceTab(QFrame):
             hint = "Load an SPD to inspect or add PowerDC resistance measurements."
         elif section.error or section.insertion is None:
             hint = section.error or "No safe PowerDC or NetList section was found in this SPD."
-        elif not self.table.rowCount():
+        elif not self.model.order:
             hint = ("Add a measurement using the positive and negative RefDes and NET."
                     if can_add else "No component pins with NET names were found for a new measurement.")
         else:
@@ -456,10 +537,11 @@ class ResistanceTab(QFrame):
         else:
             index = max(len(records), max(proposed, default=-1) + 1)
             proposed[index] = Measurement(**fields)
-        build_resistance_edits(self.path, self.inventory, proposed)
+        build_resistance_edits(self.path, self.inventory, proposed, validate_only=True)
         self.changes = proposed
         if not selected:
-            self.search.clear()
+            with QSignalBlocker(self.search):
+                self.search.clear()
             selected = [index]
         self._refresh(set(selected))
 

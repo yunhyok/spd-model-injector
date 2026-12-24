@@ -5,7 +5,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from openpyxl import Workbook, load_workbook
-from PySide6.QtCore import QEventLoop, QItemSelectionModel, QTimer, Qt, QPoint
+from PySide6.QtCore import QItemSelectionModel, QPoint, Qt, QThread
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QAbstractItemView, QFrame, QHeaderView, QMessageBox, QPlainTextEdit, QSplitter, QTabWidget
@@ -829,6 +829,8 @@ def test_main_window_refdes_status_import_round_trips_unknown_only_for_unknown_r
 
     assert window.refdes_activation_status_changes == {"C285_0": "Disabled"}
     assert "Unknown Activation Status: Unknown" in window.validate_refdes_status_file(invalid_path)
+    assert any("Unsupported .Connect Usage" in error for error in window.validate_refdes_status_file(invalid_path))
+    assert window.validate_refdes_activation_status_changes({"C100_0": "Enabled"})
 
 
 def test_main_window_refdes_status_import_rejects_unreadable_xlsx(tmp_path: Path) -> None:
@@ -973,6 +975,58 @@ def test_component_filter_hides_non_matching_rows_and_updates_header() -> None:
     assert window.component_list_label.text() == "PartialCkt Components (3/3)"
 
 
+def test_loaded_model_is_read_once_and_matching_filter_preserves_selection(tmp_path: Path, monkeypatch) -> None:
+    QApplication.instance() or QApplication([])
+    window = MainWindow()
+    reads = []
+    monkeypatch.setattr("spd_model_injector.ui.main_window.read_block_body",
+                        lambda path, block: reads.append(block.component_name) or "C1 1 2 1u\n")
+    record = RefDesRecord("CAP", "C1", "Enabled")
+    window._pending_spd_path = tmp_path / "first.spd"
+    window._scan_finished(SpdInventory([_make_block("CAP"), _make_block("OTHER")], [record]))
+    window.refdes_table.selectRow(0)
+    window.editor.selectAll()
+    window.component_filter.setText("cap")
+    window.component_filter.clear()
+    assert reads == ["CAP"]
+    assert window.editor.textCursor().hasSelection()
+    assert window.selected_refdes_names() == ["C1"]
+    assert window.effective_refdes_records()[0] is record
+
+    window._pending_spd_path = tmp_path / "next.spd"
+    window._scan_finished(SpdInventory([_make_block("OTHER")], [RefDesRecord("OTHER", "C1", "Disabled")]))
+    assert reads == ["CAP", "OTHER"]
+    assert window.original_component_for_refdes("C1") == "OTHER"
+    assert window.original_activation_status_for_refdes("C1") == "Disabled"
+    window.close()
+
+
+def test_manual_batch_draft_keeps_its_original_targets_until_applied_or_reverted() -> None:
+    QApplication.instance() or QApplication([])
+    window = MainWindow()
+    window.blocks = [_make_block(name) for name in ("C1", "C2", "C3")]
+    window.populate_components()
+    for apply in (True, False):
+        window.component_list.setCurrentRow(0)
+        window.component_list.item(1).setSelected(True)
+        window.editor.setPlainText("Cmanual 1 2 3u")
+        window.component_list.setCurrentRow(2)
+        window.component_list.clearSelection()
+        assert [block.component_name for block in window.selected_component_blocks()] == ["C1", "C2"]
+        assert window.component_list.currentRow() == 0
+        assert window._batch_edit_pending and window.editor.toPlainText() == "Cmanual 1 2 3u"
+        assert "Validate/Convert or Revert" in window.validation_label.text()
+        if apply:
+            window.validate_current_text()
+            assert window.replacements == {"C1": "Cmanual 1 2 3u\n", "C2": "Cmanual 1 2 3u\n"}
+        else:
+            window.revert_current()
+            assert not window.replacements
+        window.component_list.setCurrentRow(2)
+        assert not window._batch_edit_pending and window.current_block().component_name == "C3"
+    window.close()
+
+
 def test_find_shortcut_follows_the_active_workspace() -> None:
     app = QApplication.instance() or QApplication([])
     window = MainWindow()
@@ -989,6 +1043,8 @@ def test_find_shortcut_follows_the_active_workspace() -> None:
             assert app.focusWidget() is search
             assert search.selectedText() == "existing search"
     finally:
+        # The offscreen backend keeps Ctrl pressed when the shortcut consumed F.
+        QTest.keyRelease(window, Qt.Key.Key_Control)
         window.hide()
 
 
@@ -1086,7 +1142,7 @@ def test_busy_state_disables_load_export_validate_actions_and_buttons() -> None:
 
 
 def test_main_window_load_spd_populates_components_from_worker(tmp_path: Path) -> None:
-    QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication([])
     spd_path = tmp_path / "board.spd"
     spd_path.write_text(
         "Title\n"
@@ -1098,22 +1154,14 @@ def test_main_window_load_spd_populates_components_from_worker(tmp_path: Path) -
         newline="\n",
     )
     window = MainWindow()
-    loop = QEventLoop()
-    original_finished = window._scan_finished
-
-    def finished(inventory: SpdInventory) -> None:
-        original_finished(inventory)
-        loop.quit()
-
-    window._scan_finished = finished
+    update_threads = []
+    window.refdes_table.model().rowsInserted.connect(
+        lambda *_: update_threads.append(QThread.currentThread()), Qt.ConnectionType.DirectConnection
+    )
     window.load_spd(spd_path)
-    QTimer.singleShot(3000, loop.quit)
-    loop.exec()
+    _spin_until(app, lambda: not window._busy and window._scan_thread is None, 15, "RefDes scan")
 
-    if window._scan_thread is not None and window._scan_thread.isRunning():
-        window._scan_thread.quit()
-        window._scan_thread.wait(1000)
-
+    assert update_threads == [app.thread()]
     assert window.component_list.count() == 1
     assert window.blocks[0].component_name == "C1"
     assert window.refdes_table.rowCount() == 1

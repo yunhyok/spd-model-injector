@@ -49,30 +49,19 @@ def _text(handle, start: int, end: int) -> str:
     return _normalize_newlines(raw.decode("utf-8"))
 
 
-def _connect_header(handle, record) -> tuple[str, int]:
-    header = _text(handle, record.connect_line_start_offset, record.connect_line_end_offset).rstrip("\n")
-    end = record.connect_line_end_offset
-    while end < record.connect_block_end_offset:
-        handle.seek(end)
-        raw = handle.readline()
-        if not raw.lstrip().startswith(b"+"):
-            break
-        header += " " + raw.decode("utf-8").strip()[1:].strip()
-        end += len(raw)
-    return header + "\n", end
-
-
 def _pins(handle, record) -> dict[str, tuple[str, str]]:
-    _, start = _connect_header(handle, record)
-    text = _text(handle, start, record.connect_block_end_offset)
-    lines = text.splitlines()
+    # The scanner already distinguishes header continuations from pins named "+".
+    start, end = record.connect_line_end_offset, record.connect_block_end_offset
+    if start is None or end is None or not 0 <= start <= end:
+        raise ValueError(f"Malformed .Connect range for RefDes {record.refdes_name}.")
+    lines = _text(handle, start, end).splitlines()
     if not lines or lines[-1].strip().lower() != ".endc":
         raise ValueError(f"Missing .EndC for RefDes {record.refdes_name}.")
     pins = {}
     for line in lines[:-1]:
         if not line.strip() or line.lstrip().startswith("*"):
             continue
-        match = re.fullmatch(r"\s*(\S+)\s+(\$Package\.Node\S+)\s*", line, re.I)
+        match = re.fullmatch(r"\s*(\S+)\s+(\$Package\.Node\S+)\s*", line, re.IGNORECASE)
         if not match or match[1] in pins:
             raise ValueError(f"Unsupported or duplicate pin in RefDes {record.refdes_name}: {line.strip()}")
         pin, token = match.groups()
@@ -122,7 +111,7 @@ def _model_edits(source, src_inv, dst_inv):
     return edits, detail
 
 
-_PORT_NODE = re.compile(r"\$Package\.Node\S+", re.I)
+_PORT_NODE = re.compile(r"\$Package\.Node\S+", re.IGNORECASE)
 
 
 @dataclass
@@ -155,7 +144,7 @@ def _port_text(path, inventory) -> tuple[list[str], list[_Port]]:
     for index, line in enumerate(lines[1:-1], start=1):
         if not line.strip() or line.lstrip().startswith("*"):
             continue
-        header = re.match(r"^(Port\d+\S*)(?:\s|$)", line, re.I)
+        header = re.match(r"^(Port\d+\S*)(?:\s|$)", line, re.IGNORECASE)
         if header:
             if header[1] in names:
                 raise ValueError(f"Duplicate Port name: {header[1]}.")
@@ -167,7 +156,7 @@ def _port_text(path, inventory) -> tuple[list[str], list[_Port]]:
             raise ValueError(f"Unsupported Port record: {line.strip()}")
         terminals = ports[-1].terminals
         content = line.lstrip()[1:].strip()
-        terminal = re.match(r"(Positive|Negative)Terminal\b\s*(.*)", content, re.I)
+        terminal = re.match(r"(Positive|Negative)Terminal\b\s*(.*)", content, re.IGNORECASE)
         if terminal:
             current_terminal, content = terminal[1].lower(), terminal[2]
             if current_terminal in terminals:
@@ -330,18 +319,27 @@ def copy_spd_settings(
     if target_signature is not None and target_signature != signatures[1]:
         raise ValueError("Target SPD changed since loading. Reload before copying settings.")
 
-    def progress(message, current=0, total=0):
-        if progress_callback:
-            progress_callback(message, current, total)
+    last_progress = None
 
-    progress("Validating selected stackup and NET activation settings")
+    def progress(message, current=0, total=0):
+        nonlocal last_progress
+        status = (message, current * 100 // total if total else None)
+        if progress_callback and status != last_progress:
+            progress_callback(message, current, total)
+            last_progress = status
+
+    def scan(path, role):
+        def report(message, current, total):
+            label = f"Scanning {role} models and connections" if total else f"{role.title()} SPD - {message}"
+            progress(label, current, total)
+
+        return scan_spd_inventory(path, progress_callback=report if progress_callback else None)
+
     edits, summary = build_structure_edits(source, target, copy_stackup=options.stackup,
-                                           copy_activation=options.channel_activation)
+                                           copy_activation=options.channel_activation, progress_callback=progress)
     if options.component_models or options.ports:
-        progress("Scanning source models and connections")
-        src_inv = scan_spd_inventory(source)
-        progress("Scanning target models and connections")
-        dst_inv = scan_spd_inventory(target)
+        src_inv = scan(source, "source")
+        dst_inv = scan(target, "target")
         if options.component_models:
             progress("Applying SPICE models to matching component names")
             changes, detail = _model_edits(source, src_inv, dst_inv)
@@ -369,15 +367,18 @@ def copy_spd_settings(
             temporary_path = Path(dst.name)
             cursor, pending_cr = 0, False
             for start, end, text in edits:
-                pending_cr = _copy_range(src, dst, cursor, start, pending_cr)
+                pending_cr = _copy_range(src, dst, cursor, start, pending_cr,
+                                         progress_callback=progress, total=signatures[1][2])
                 if pending_cr:
                     dst.write(b"\n")
                     pending_cr = False
                 dst.write(text.encode("utf-8"))
                 cursor = end
-            pending_cr = _copy_range(src, dst, cursor, None, pending_cr)
+            pending_cr = _copy_range(src, dst, cursor, None, pending_cr,
+                                     progress_callback=progress, total=signatures[1][2])
             if pending_cr:
                 dst.write(b"\n")
+            progress("Finalizing new SPD")
             dst.flush()
             os.fsync(dst.fileno())
         if signatures != (_source_signature(source), _source_signature(target)):

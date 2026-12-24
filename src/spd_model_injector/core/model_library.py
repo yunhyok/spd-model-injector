@@ -17,7 +17,7 @@ MAX_INDEX_BYTES = 256 * 1024 * 1024
 MAX_ENTRIES = 100_000
 _EXTENSIONS = {".mod", ".lib", ".cir", ".sp", ".spi", ".spice", ".ckt", ".net", ".txt", ".inc"}
 _SUBCKT = re.compile(r"^\s*\.subckt\s+([^\s;$]+)", re.IGNORECASE)
-_CAPACITANCE = re.compile(r"(?<![\d.])((?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)(?:\s*)([pnum]?)\s*f(?![a-z])")
+_CAPACITANCE = re.compile(r"(?<![\d.])((?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?)\s*+([pnum]?)\s*f(?![a-z])")
 _SCALES = {"": 0, "m": -3, "u": -6, "n": -9, "p": -12}
 
 

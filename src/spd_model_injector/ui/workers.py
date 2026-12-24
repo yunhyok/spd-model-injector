@@ -36,6 +36,7 @@ class ScanWorker(QObject):
 
 
 class ExportWorker(QObject):
+    progress = Signal(str, object, object)
     finished = Signal(str)
     failed = Signal(str)
 
@@ -108,6 +109,7 @@ class ExportWorker(QObject):
                 inventory=self.inventory,
                 resistance_changes=self.resistance_changes,
                 enable_resistance_mode=self.enable_resistance_mode,
+                progress_callback=self.progress.emit,
             )
             self.finished.emit(str(self.output_path))
         except Exception as exc:  # pragma: no cover - surfaced to UI

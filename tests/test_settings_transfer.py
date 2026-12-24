@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from spd_model_injector.core import spd
 from spd_model_injector.core.settings_transfer import CopySettingsOptions, copy_spd_settings
 from spd_model_injector.core.spd import read_block_body, scan_spd_inventory
 
@@ -70,6 +71,21 @@ def test_settings_can_be_copied_independently(paths, setting):
     assert ".Component C1 9mm 2mm StartLayer = Signal$TOP" in result
     assert "Node10!!1::SIG" not in result
     assert (source.read_bytes(), target.read_bytes()) == originals
+
+
+def test_copy_reports_progress_for_each_input_and_write(paths, monkeypatch):
+    source, target, output = paths
+    monkeypatch.setattr(spd, "_SCAN_WINDOW", 128)
+    events = []
+    copy_spd_settings(source, target, output, CopySettingsOptions(), progress_callback=lambda *args: events.append(args))
+
+    for role, path in (("source", source), ("target", target)):
+        for stage in (f"Locating {role} SPD settings", f"Scanning {role} models and connections"):
+            assert any(message == stage and 0 < current < total == path.stat().st_size
+                       for message, current, total in events)
+    size = target.stat().st_size
+    assert any(message == "Writing new SPD" and 0 < current < total == size for message, current, total in events)
+    assert events[-1] == ("Settings copied", size, size)
 
 
 def test_applies_matching_model_without_copying_assignments_or_activation(paths):
@@ -254,6 +270,18 @@ def test_port_node_replacements_skip_comments(paths):
     result = output.read_bytes()
     assert comment in result
     assert b"PositiveTerminal $Package.Node20!!1::SIG\n" in result
+
+
+def test_port_copy_keeps_signed_pins_after_connect_continuation(paths):
+    source, target, output = paths
+    for path in (source, target):
+        text = path.read_text(encoding="utf-8").replace(" Usage =", "\n+ Usage =")
+        text = text.replace("\n1 $Package", "\n+ $Package").replace("\n2 $Package", "\n- $Package")
+        path.write_text(text, encoding="utf-8")
+
+    copy_spd_settings(source, target, output, _PORTS_ONLY)
+    assert b"PositiveTerminal $Package.Node20!!1::SIG\n" in output.read_bytes()
+    assert b"NegativeTerminal $Package.Node21!!2::GND\n" in output.read_bytes()
 
 
 def test_copies_ports_when_target_has_no_port_section(paths):

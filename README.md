@@ -2,7 +2,7 @@
 
 SPD Model Injector is a Windows desktop tool for editing embedded SPICE models, ports and PowerDC settings in Cadence `.spd` files.
 
-The app scans `.PartialCkt` / `.EndPartialCkt` blocks, lets you select a component, and replaces that component's existing PartialCkt body with a prepared SPICE model body. It is designed for large SPD files, so scanning and output writing use streaming file I/O instead of loading the entire board file into memory.
+The app scans `.PartialCkt` / `.EndPartialCkt` blocks, lets you select a component, and replaces that component's existing PartialCkt body with a prepared SPICE model body. It locates sections in a read-only memory map and decodes the relevant records. Exports use streaming I/O to write a new file in chunks.
 
 ## Features
 
@@ -29,6 +29,13 @@ The app scans `.PartialCkt` / `.EndPartialCkt` blocks, lets you select a compone
 - Change the properties of VRMs and Sinks already defined in the SPD (`NominalVoltage`, `SenseVoltage`, `OutputCurrent`, `Current`, `Model`, ...) for many rows at once, with search and multi-selection.
 - Add, edit and delete PowerDC resistance measurements, including component pins and DC-R limits.
 - Write output as UTF-8 with LF line endings.
+
+## Large SPD files (0.14.1)
+
+- The status bar reports the current scan, validation or write stage. Byte counts refer to the source file for that stage.
+- Resistance Measurements draws only the visible cells. Search, sort and multi-row operations keep the original row identities even when names repeat.
+- RefDes status edits preserve the additional binary Usage flag that Cadence can add on save. Unsupported combinations stay Unknown and are protected from status changes.
+- Component renames and clones check for conflicting part names, including parts without an embedded model.
 
 ## Resistance Measurements (0.14.0)
 
